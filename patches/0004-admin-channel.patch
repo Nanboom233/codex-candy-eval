@@ -150,10 +150,10 @@ index 0000000000000000000000000000000000000000..deeea7b035c96f811257ee5ca58a7e3f
 +	}
 +}
 diff --git a/backend/internal/repository/http_upstream.go b/backend/internal/repository/http_upstream.go
-index af965e15ac87f63e064ca29f63710d46cb33d69b..e0e2e8b4f318d2b713b56bd4f774c12089d0d7f2 100644
+index 480f0456732a37a8dae83e74c46c31dbc2b1cd26..ce2c31372f85b2d7be2ce022e23a1b84982caec7 100644
 --- a/backend/internal/repository/http_upstream.go
 +++ b/backend/internal/repository/http_upstream.go
-@@ -313,7 +313,7 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
+@@ -315,7 +315,7 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
  	resp, err := servertiming.Do(client, req.WithContext(ctx))
  	if err != nil {
  		cancel()
@@ -164,10 +164,10 @@ index af965e15ac87f63e064ca29f63710d46cb33d69b..e0e2e8b4f318d2b713b56bd4f774c120
  	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
 diff --git a/backend/internal/service/account_codex_eval_service.go b/backend/internal/service/account_codex_eval_service.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d800665402f25bbc
+index 0000000000000000000000000000000000000000..d462d84d00d20a7c4b074cbff63f200fcd4c811c
 --- /dev/null
 +++ b/backend/internal/service/account_codex_eval_service.go
-@@ -0,0 +1,970 @@
+@@ -0,0 +1,989 @@
 +package service
 +
 +import (
@@ -303,6 +303,12 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +		case PlatformGrok:
 +			for _, m := range xai.DefaultModels() {
 +				ids = append(ids, m.ID)
++			}
++		case PlatformOllamaCloud:
++			if allowed := account.GetOllamaCloudOutboundModels(); len(allowed) > 0 {
++				ids = append(ids, allowed...)
++			} else {
++				ids = append(ids, DefaultOllamaCloudModelIDs()...)
 +			}
 +		default:
 +			for _, m := range openai.DefaultModels {
@@ -470,17 +476,6 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +		if authToken == "" {
 +			return nil, fmt.Errorf("No API key available")
 +		}
-+		baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
-+		if baseURL == "" {
-+			baseURL = credentialAccount.GetOpenAIBaseURL()
-+		}
-+		if baseURL == "" {
-+			baseURL = "https://api.openai.com"
-+		}
-+		normalized, validationErr := s.validateUpstreamBaseURL(baseURL)
-+		if validationErr != nil {
-+			return nil, fmt.Errorf("Invalid base URL: %w", validationErr)
-+		}
 +		if siwcToken == "" {
 +			if credentialAccount.RoutesProtocolByInbound() {
 +				proto := credentialAccount.GetAPIProtocol()
@@ -490,6 +485,28 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +			} else {
 +				chat = !openai_compat.ShouldUseResponsesAPI(account.Extra)
 +			}
++		}
++		var baseURL string
++		if siwcToken != "" {
++			baseURL = strings.TrimSpace(credentialAccount.GetCredential("base_url"))
++		} else if !chat && credentialAccount.IsAdaptiveAPIProtocol() {
++			// Adaptive multi-protocol accounts use their native Responses endpoint when available.
++			baseURL = strings.TrimSpace(credentialAccount.GetCNProtocolBaseURL(APIProtocolResponses))
++		} else {
++			baseURL = strings.TrimSpace(credentialAccount.GetOpenAIBaseURL())
++			if baseURL == "" && !credentialAccount.IsMultiProtocolAPIKey() {
++				baseURL = strings.TrimSpace(credentialAccount.GetCredential("base_url"))
++			}
++		}
++		if baseURL == "" {
++			if !credentialAccount.IsOpenAI() {
++				return nil, fmt.Errorf("No base URL configured for %s account", credentialAccount.Platform)
++			}
++			baseURL = "https://api.openai.com"
++		}
++		normalized, validationErr := s.validateUpstreamBaseURL(baseURL)
++		if validationErr != nil {
++			return nil, fmt.Errorf("Invalid base URL: %w", validationErr)
 +		}
 +		if chat {
 +			apiURL = buildOpenAIChatCompletionsURL(normalized)
@@ -501,6 +518,12 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +	encoded, err := json.Marshal(payload)
 +	if err != nil {
 +		return nil, err
++	}
++	if !isOAuth && !chat && siwcToken == "" {
++		encoded, err = normalizeDeepSeekResponsesRequestBody(credentialAccount, encoded)
++		if err != nil {
++			return nil, err
++		}
 +	}
 +	var responseRequest apicompat.ResponsesRequest
 +	if chat {
@@ -636,17 +659,6 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +	return encoded
 +}
 +
-+func buildAnthropicMessagesEvalURL(normalizedBaseURL string) string {
-+	trimmed := strings.TrimRight(strings.TrimSpace(normalizedBaseURL), "/")
-+	if strings.HasSuffix(trimmed, "/v1/messages") {
-+		return trimmed + "?beta=true"
-+	}
-+	if strings.HasSuffix(trimmed, "/v1") {
-+		return trimmed + "/messages?beta=true"
-+	}
-+	return trimmed + "/v1/messages?beta=true"
-+}
-+
 +func (s *AccountTestService) sendCodexAnthropicEvaluation(ctx context.Context, account, credentialAccount *Account, model string, body []byte) (*http.Response, error) {
 +	encoded, err := prepareCodexAnthropicRequest(model, body)
 +	if err != nil {
@@ -655,8 +667,8 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +
 +	var apiURL string
 +	var authToken string
++	var baseURL string
 +	isOAuth := credentialAccount.IsOAuth()
-+	baseURL := strings.TrimSpace(credentialAccount.GetBaseURL())
 +	if isOAuth {
 +		authToken = strings.TrimSpace(credentialAccount.GetCredential("access_token"))
 +		if authToken == "" && s.claudeTokenProvider != nil {
@@ -667,15 +679,7 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +		if authToken == "" {
 +			return nil, fmt.Errorf("No access token available")
 +		}
-+		if baseURL != "" {
-+			normalized, validationErr := s.validateUpstreamBaseURL(baseURL)
-+			if validationErr != nil {
-+				return nil, fmt.Errorf("Invalid base URL: %w", validationErr)
-+			}
-+			apiURL = buildAnthropicMessagesEvalURL(normalized)
-+		} else {
-+			apiURL = testClaudeAPIURL
-+		}
++		apiURL = testClaudeAPIURL
 +	} else {
 +		authToken = strings.TrimSpace(credentialAccount.GetCredential("api_key"))
 +		if authToken == "" {
@@ -684,17 +688,29 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +		if authToken == "" {
 +			return nil, fmt.Errorf("No API key available")
 +		}
-+		if baseURL == "" {
-+			baseURL = strings.TrimSpace(credentialAccount.GetAnthropicProtocolBaseURL())
++		// Multi-protocol accounts use their provider Anthropic endpoint without the beta query parameter.
++		if protocolBase := strings.TrimSpace(credentialAccount.GetAnthropicProtocolBaseURL()); protocolBase != "" {
++			normalized, validationErr := s.validateUpstreamBaseURL(protocolBase)
++			if validationErr != nil {
++				return nil, fmt.Errorf("Invalid base URL: %w", validationErr)
++			}
++			baseURL = normalized
++			apiURL = nativeAnthropicMessagesURL(credentialAccount, normalized)
++		} else {
++			if credentialAccount.Platform != PlatformAnthropic && strings.TrimSpace(credentialAccount.GetCredential("base_url")) == "" {
++				return nil, fmt.Errorf("No base URL configured for %s account", credentialAccount.Platform)
++			}
++			rawBaseURL := strings.TrimSpace(credentialAccount.GetBaseURL())
++			if rawBaseURL == "" {
++				rawBaseURL = "https://api.anthropic.com"
++			}
++			normalized, validationErr := s.validateUpstreamBaseURL(rawBaseURL)
++			if validationErr != nil {
++				return nil, fmt.Errorf("Invalid base URL: %w", validationErr)
++			}
++			baseURL = normalized
++			apiURL = buildAnthropicMessagesURL(normalized)
 +		}
-+		if baseURL == "" {
-+			baseURL = "https://api.anthropic.com"
-+		}
-+		normalized, validationErr := s.validateUpstreamBaseURL(baseURL)
-+		if validationErr != nil {
-+			return nil, fmt.Errorf("Invalid base URL: %w", validationErr)
-+		}
-+		apiURL = buildAnthropicMessagesEvalURL(normalized)
 +	}
 +
 +	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(encoded))
@@ -788,6 +804,9 @@ index 0000000000000000000000000000000000000000..2d35cfe54da51d34b2611095d8006654
 +			req.Header.Set("Authorization", "Bearer "+accessToken)
 +		}
 +	} else {
++		if credentialAccount.Platform != PlatformGemini && strings.TrimSpace(credentialAccount.GetCredential("base_url")) == "" {
++			return nil, fmt.Errorf("No base URL configured for %s account", credentialAccount.Platform)
++		}
 +		req, err = s.buildGeminiAPIKeyRequest(ctx, credentialAccount, model, geminiPayload)
 +	}
 +	if err != nil {

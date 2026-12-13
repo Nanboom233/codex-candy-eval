@@ -1265,10 +1265,10 @@ index 0000000000000000000000000000000000000000..afefdc03ab6f27f08526ad0108403c8f
 +}
 diff --git a/backend/internal/codexeval/web/credentials.js b/backend/internal/codexeval/web/credentials.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..c277530ea4b862e5c2ccf453e828ef229c3c9d9c
+index 0000000000000000000000000000000000000000..27c45f9246945679e8bcdc558f463cd737c60d94
 --- /dev/null
 +++ b/backend/internal/codexeval/web/credentials.js
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,77 @@
 +"use strict";
 +const PLATFORM_LABELS = {
 +  openai: "OpenAI",
@@ -1281,6 +1281,7 @@ index 0000000000000000000000000000000000000000..c277530ea4b862e5c2ccf453e828ef22
 +  deepseek: "DeepSeek",
 +  minimax: "MiniMax",
 +  opencode_go: "OpenCode",
++  ollama_cloud: "Ollama Cloud",
 +  typesafe: "TypeSafe",
 +  command_code: "Command Code",
 +  cline: "Cline",

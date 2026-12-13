@@ -155,7 +155,7 @@ func TestCodexInspectionModelTransitions(t *testing.T) {
 }
 
 func TestCodexInspectionModelSkips(t *testing.T) {
-	for _, kind := range []string{"absent", "unrestricted", "passthrough", "disabled", "empty list"} {
+	for _, kind := range []string{"absent", "unrestricted", "passthrough", "ollama cloud", "disabled", "empty list"} {
 		t.Run(kind, func(t *testing.T) {
 			svc, repo := newCodexInspectionModelFixture(map[string]any{"gpt-6.1-sol": "gpt-6.1-sol"})
 			a := repo.accounts[20]
@@ -168,6 +168,8 @@ func TestCodexInspectionModelSkips(t *testing.T) {
 				delete(a.Credentials, "model_mapping")
 			case "passthrough":
 				a.Extra["openai_passthrough"] = true
+			case "ollama cloud":
+				a.Platform = PlatformOllamaCloud
 			case "disabled":
 				s.ControlModels = false
 			case "empty list":

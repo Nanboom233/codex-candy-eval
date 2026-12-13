@@ -375,3 +375,153 @@ func TestCodexEvalMultiProviderSendersAndSIWC(t *testing.T) {
 		require.Equal(t, "Reply with OK.", gjson.GetBytes(boundPayload, "input.0.content").String())
 	})
 }
+
+func TestCodexEvalMultiProtocolEndpointsAndOllamaCloudFallback(t *testing.T) {
+	body := []byte(`{"model":"qwen3-coder:480b","stream":true,"store":true,"previous_response_id":"resp_prev","input":[{"role":"user","content":"Reply with OK."}]}`)
+	anthropicSSE := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	responsesSSE := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":5,"output_tokens":1}}}` + "\n\n"
+
+	t.Run("ollama-cloud-anthropic-default-no-beta-and-bearer-auth", func(t *testing.T) {
+		account := &Account{
+			ID: 71, Name: "ollama-anthropic", Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey, Concurrency: 1,
+			Credentials: map[string]any{"api_key": "ollama-fixture-key", "api_protocol": APIProtocolAnthropic},
+		}
+		repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{71: account}}}
+		upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, anthropicSSE)}}
+		svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+		resp, err := svc.SendCodexEvaluation(context.Background(), 71, body, nil)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Len(t, upstream.requests, 1)
+		req := upstream.requests[0]
+		require.Equal(t, "https://ollama.com/v1/messages", req.URL.String())
+		require.Empty(t, req.URL.RawQuery)
+		require.Equal(t, "Bearer ollama-fixture-key", req.Header.Get("Authorization"))
+		require.Empty(t, req.Header.Get("x-api-key"))
+	})
+
+	t.Run("ollama-cloud-anthropic-custom-v1-base-avoids-double-v1", func(t *testing.T) {
+		account := &Account{
+			ID: 72, Name: "ollama-anthropic-custom", Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey, Concurrency: 1,
+			Credentials: map[string]any{"api_key": "ollama-fixture-key", "api_protocol": APIProtocolAnthropic, "base_url": "https://ollama-relay.example/v1"},
+		}
+		repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{72: account}}}
+		upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, anthropicSSE)}}
+		svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+		resp, err := svc.SendCodexEvaluation(context.Background(), 72, body, nil)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "https://ollama-relay.example/v1/messages", upstream.requests[0].URL.String())
+	})
+
+	t.Run("deepseek-anthropic-empty-base-uses-provider-endpoint", func(t *testing.T) {
+		account := &Account{
+			ID: 73, Name: "deepseek-anthropic", Platform: PlatformDeepseek, Type: AccountTypeAPIKey, Concurrency: 1,
+			Credentials: map[string]any{"api_key": "ds-fixture-key", "api_protocol": APIProtocolAnthropic},
+		}
+		repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{73: account}}}
+		upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, anthropicSSE)}}
+		svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+		resp, err := svc.SendCodexEvaluation(context.Background(), 73, body, nil)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, DefaultDeepseekAnthropicBaseURL+"/v1/messages", upstream.requests[0].URL.String())
+		require.Empty(t, upstream.requests[0].URL.RawQuery)
+	})
+
+	t.Run("non-anthropic-empty-base-never-leaks-to-api-anthropic", func(t *testing.T) {
+		account := &Account{
+			ID: 74, Name: "ag-missing-base", Platform: PlatformAntigravity, Type: AccountTypeAPIKey, Concurrency: 1,
+			Credentials: map[string]any{"api_key": "ag-secret-key"},
+		}
+		repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{74: account}}}
+		upstream := &queuedHTTPUpstream{}
+		svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+		for _, model := range []string{"claude-sonnet-4-6", "gemini-3-flash"} {
+			reqBody := []byte(`{"model":"` + model + `","stream":true,"input":[{"role":"user","content":"Reply with OK."}]}`)
+			_, err := svc.SendCodexEvaluation(context.Background(), 74, reqBody, nil)
+			require.ErrorContains(t, err, "No base URL configured", model)
+			require.Empty(t, upstream.requests, model)
+		}
+	})
+
+	t.Run("adaptive-responses-uses-cn-responses-base-and-stateless-normalization", func(t *testing.T) {
+		account := &Account{
+			ID: 75, Name: "ollama-adaptive", Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey, Concurrency: 1,
+			Credentials: map[string]any{
+				"api_key":      "ollama-fixture-key",
+				"api_protocol": APIProtocolAdaptive,
+				"api_base_urls": map[string]any{
+					APIProtocolChatCompletions: "https://chat-only.example/v1",
+					APIProtocolResponses:       "https://responses-native.example/v1",
+				},
+			},
+		}
+		repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{75: account}}}
+		upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, responsesSSE)}}
+		svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+		resp, err := svc.SendCodexEvaluation(context.Background(), 75, body, nil)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Len(t, upstream.requests, 1)
+		req := upstream.requests[0]
+		require.Equal(t, "https://responses-native.example/v1/responses", req.URL.String())
+		sent, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(sent, "store").Bool())
+		require.False(t, gjson.GetBytes(sent, "previous_response_id").Exists())
+	})
+
+	t.Run("ollama-cloud-models-fallback-uses-allowed-and-default-catalog", func(t *testing.T) {
+		withAllowed := &Account{
+			ID: 76, Name: "ollama-allowed", Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey, Concurrency: 1,
+			Credentials: map[string]any{"api_key": "ollama-fixture-key"},
+			Extra:       map[string]any{"allowed_models": []any{"qwen3-coder:480b", "gpt-oss:120b"}},
+		}
+		withoutAllowed := &Account{
+			ID: 77, Name: "ollama-default", Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey, Concurrency: 1,
+			Credentials: map[string]any{"api_key": "ollama-fixture-key"},
+		}
+		repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{
+			accountsByID: map[int64]*Account{76: withAllowed, 77: withoutAllowed},
+		}}
+		svc := &AccountTestService{accountRepo: repo, cfg: &config.Config{}}
+
+		allowedModels, err := svc.CodexEvalModels(context.Background(), 76)
+		require.NoError(t, err)
+		allowedIDs := make([]string, 0, len(allowedModels))
+		for _, m := range allowedModels {
+			allowedIDs = append(allowedIDs, m.ID)
+		}
+		require.Equal(t, []string{"qwen3-coder:480b", "gpt-oss:120b"}, allowedIDs)
+
+		defaultModels, err := svc.CodexEvalModels(context.Background(), 77)
+		require.NoError(t, err)
+		defaultIDs := make([]string, 0, len(defaultModels))
+		for _, m := range defaultModels {
+			defaultIDs = append(defaultIDs, m.ID)
+		}
+		require.Equal(t, DefaultOllamaCloudModelIDs(), defaultIDs)
+	})
+
+	t.Run("non-openai-empty-base-never-leaks-to-api-openai", func(t *testing.T) {
+		for i, platform := range []string{PlatformGrok, PlatformTypeSafe} {
+			id := int64(78 + i)
+			account := &Account{
+				ID: id, Name: platform + "-missing-base", Platform: platform, Type: AccountTypeAPIKey, Concurrency: 1,
+				Credentials: map[string]any{"api_key": platform + "-secret-key"},
+			}
+			repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{id: account}}}
+			upstream := &queuedHTTPUpstream{}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+			_, err := svc.SendCodexEvaluation(context.Background(), id, body, nil)
+			require.ErrorContains(t, err, "No base URL configured", platform)
+			require.Empty(t, upstream.requests, platform)
+		}
+	})
+}

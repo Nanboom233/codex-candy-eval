@@ -1347,10 +1347,10 @@ index 0000000000000000000000000000000000000000..789531d12fe0c37632efafd98f79aa64
 +}
 diff --git a/backend/internal/service/codex_inspection_models.go b/backend/internal/service/codex_inspection_models.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..52d4398078ef8d70d2f1794d9c334a3db9ae1ed3
+index 0000000000000000000000000000000000000000..adf7a8663ed99bba5beca2a2f814e0c033b627a7
 --- /dev/null
 +++ b/backend/internal/service/codex_inspection_models.go
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,113 @@
 +package service
 +
 +import (
@@ -1403,7 +1403,8 @@ index 0000000000000000000000000000000000000000..52d4398078ef8d70d2f1794d9c334a3d
 +	removed = unique
 +	switch verdict {
 +	case codexeval.InspectionVerdictDegraded:
-+		if settings.ControlModels && !account.IsOpenAIPassthroughEnabled() {
++		// Skip model_mapping edits for Ollama Cloud to preserve its pricing gate.
++		if settings.ControlModels && !account.IsOpenAIPassthroughEnabled() && !account.IsOllamaCloud() {
 +			for _, name := range settings.DegradedRemoveModels {
 +				if target, ok := mapping[name].(string); ok && target == name {
 +					delete(mapping, name)
