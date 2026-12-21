@@ -164,10 +164,10 @@ index 480f0456732a37a8dae83e74c46c31dbc2b1cd26..ce2c31372f85b2d7be2ce022e23a1b84
  	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
 diff --git a/backend/internal/service/account_codex_eval_service.go b/backend/internal/service/account_codex_eval_service.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d462d84d00d20a7c4b074cbff63f200fcd4c811c
+index 0000000..74febc3
 --- /dev/null
 +++ b/backend/internal/service/account_codex_eval_service.go
-@@ -0,0 +1,989 @@
+@@ -0,0 +1,1002 @@
 +package service
 +
 +import (
@@ -514,6 +514,7 @@ index 0000000000000000000000000000000000000000..d462d84d00d20a7c4b074cbff63f200f
 +			apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalized)
 +		}
 +	}
++	officialAPIKey := credentialAccount.IsOpenAIApiKey() && siwcToken == "" && isOfficialOpenAIModelsBaseURL(apiURL)
 +	payload["model"], _ = json.Marshal(model)
 +	encoded, err := json.Marshal(payload)
 +	if err != nil {
@@ -545,14 +546,15 @@ index 0000000000000000000000000000000000000000..d462d84d00d20a7c4b074cbff63f200f
 +		return nil, err
 +	}
 +	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
-+	if !isOAuth && !chat && siwcToken == "" {
-+		applyOpenAICodexProbeHeaders(req.Header)
-+	}
-+	// Only Codex protocol fields are accepted from the caller. Administrator
-+	// authorization, target URL and proxy never leave this boundary.
-+	for _, key := range []string{"Accept", "Originator", "User-Agent", "Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite"} {
-+		if values := headers.Values(key); len(values) > 0 {
-+			req.Header[key] = append([]string(nil), values...)
++	if !officialAPIKey {
++		if !isOAuth && !chat && siwcToken == "" {
++			applyOpenAICodexProbeHeaders(req.Header)
++		}
++		// Copy only Codex protocol headers from the caller.
++		for _, key := range []string{"Originator", "User-Agent", "Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite"} {
++			if values := headers.Values(key); len(values) > 0 {
++				req.Header[key] = append([]string(nil), values...)
++			}
 +		}
 +	}
 +	req.Header.Set("Content-Type", "application/json")
@@ -580,6 +582,10 @@ index 0000000000000000000000000000000000000000..d462d84d00d20a7c4b074cbff63f200f
 +		}
 +		setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 +		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
++	} else if siwcToken == "" {
++		if custom := strings.TrimSpace(credentialAccount.GetOpenAIUserAgent()); custom != "" {
++			req.Header.Set("User-Agent", custom)
++		}
 +	}
 +	if chat {
 +		applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
@@ -606,11 +612,13 @@ index 0000000000000000000000000000000000000000..d462d84d00d20a7c4b074cbff63f200f
 +		raw, readErr := io.ReadAll(resp.Body)
 +		_ = resp.Body.Close()
 +		raw = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, raw)
-+		if resp.StatusCode == http.StatusTooManyRequests {
-+			s.reconcileOpenAI429State(ctx, account, resp.Header, raw)
-+		}
-+		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
-+			_ = s.accountRepo.SetError(ctx, account.ID, fmt.Sprintf("Authentication failed (401): %s", raw))
++		if siwcToken == "" {
++			if resp.StatusCode == http.StatusTooManyRequests {
++				s.reconcileOpenAI429State(ctx, account, resp.Header, raw)
++			}
++			if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
++				_ = s.accountRepo.SetError(ctx, account.ID, fmt.Sprintf("Authentication failed (401): %s", raw))
++			}
 +		}
 +		resp.Body = io.NopCloser(bytes.NewReader(raw))
 +		resp.ContentLength = int64(len(raw))
@@ -717,20 +725,25 @@ index 0000000000000000000000000000000000000000..d462d84d00d20a7c4b074cbff63f200f
 +	if err != nil {
 +		return nil, err
 +	}
-+	for k, v := range claude.DefaultHeaders() {
-+		req.Header.Set(k, v)
-+	}
-+	req.Header.Set("Content-Type", "application/json")
-+	req.Header.Set("Accept", "text/event-stream")
-+	req.Header.Set("anthropic-version", "2023-06-01")
-+	if isOAuth {
-+		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
-+		req.Header.Set("Authorization", "Bearer "+authToken)
++	if !isOAuth && credentialAccount.Platform == PlatformAnthropic && baseURL != "" && isOfficialAnthropicAPIBaseURL(baseURL) && shouldUseStandardAnthropicAPIKeyProbe(credentialAccount) {
++		req.Header.Set("Accept", "text/event-stream")
++		applyClaudeAccountTestHeaders(req, credentialAccount, authToken)
 +	} else {
-+		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
-+		setAnthropicAPIKeyAuthHeader(req.Header, credentialAccount, authToken, baseURL)
++		for k, v := range claude.DefaultHeaders() {
++			req.Header.Set(k, v)
++		}
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Accept", "text/event-stream")
++		req.Header.Set("anthropic-version", "2023-06-01")
++		if isOAuth {
++			req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
++			req.Header.Set("Authorization", "Bearer "+authToken)
++		} else {
++			req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
++			setAnthropicAPIKeyAuthHeader(req.Header, credentialAccount, authToken, baseURL)
++		}
++		credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 +	}
-+	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 +
 +	proxyURL := ""
 +	if account.ProxyID != nil && account.Proxy != nil {

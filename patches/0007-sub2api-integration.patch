@@ -73,10 +73,10 @@ index 058d52f..fd816d6 100644
  		adminSettings.POST("/send-test-email", h.Admin.Setting.SendTestEmail)
  		adminSettings.GET("/email-templates", h.Admin.Setting.ListEmailTemplates)
 diff --git a/backend/internal/service/admin_account.go b/backend/internal/service/admin_account.go
-index 98d7599..c7b87d4 100644
+index c3399bf..d808687 100644
 --- a/backend/internal/service/admin_account.go
 +++ b/backend/internal/service/admin_account.go
-@@ -815,6 +815,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+@@ -819,6 +819,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
  		delete(normalizedExtra, UpstreamModelMetadataExtraKey)
  		// 保留配额用量和专用服务受管字段，防止普通账号编辑意外覆盖。
  		for _, key := range []string{
@@ -148,7 +148,7 @@ index 83556f9..ff3146b 100644
      proxies: 'IP管理',
      redeemCodes: '兑换码',
 diff --git a/frontend/src/router/index.ts b/frontend/src/router/index.ts
-index d163d9c..a64937e 100644
+index 38bad80..88bb6ca 100644
 --- a/frontend/src/router/index.ts
 +++ b/frontend/src/router/index.ts
 @@ -548,6 +548,17 @@ const routes: RouteRecordRaw[] = [
@@ -170,15 +170,32 @@ index d163d9c..a64937e 100644
      path: '/admin/plugins',
      name: 'AdminPlugins',
 diff --git a/frontend/src/utils/embedded-url.ts b/frontend/src/utils/embedded-url.ts
-index e70d30b..d1544ba 100644
+index e70d30b..85f05b7 100644
 --- a/frontend/src/utils/embedded-url.ts
 +++ b/frontend/src/utils/embedded-url.ts
-@@ -22,7 +22,7 @@ export function buildEmbeddedUrl(
+@@ -19,10 +19,24 @@ export function buildEmbeddedUrl(
+   authToken?: string | null,
+   theme: 'light' | 'dark' = 'light',
+   lang?: string,
++  allowRootRelative = false,
  ): string {
    if (!baseUrl) return baseUrl
    try {
 -    const url = new URL(baseUrl)
-+    const url = new URL(baseUrl, typeof window !== 'undefined' ? window.location.origin : undefined)
++    let url: URL
++    if (
++      allowRootRelative &&
++      typeof window !== 'undefined' &&
++      baseUrl.startsWith('/') &&
++      !baseUrl.startsWith('//')
++    ) {
++      url = new URL(baseUrl, window.location.origin)
++      if (url.origin !== window.location.origin) {
++        return baseUrl
++      }
++    } else {
++      url = new URL(baseUrl)
++    }
      if (userId) {
        url.searchParams.set(EMBEDDED_USER_ID_QUERY_KEY, String(userId))
      }

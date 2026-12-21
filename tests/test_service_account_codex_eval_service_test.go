@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -48,7 +49,11 @@ func TestCodexEvalNativeSender(t *testing.T) {
 			sent, err := io.ReadAll(req.Body)
 			require.NoError(t, err)
 			require.Equal(t, "Bearer fixture-upstream-key", req.Header.Get("Authorization"))
-			require.Equal(t, "fixture-session", req.Header.Get("Session-Id"))
+			require.Empty(t, req.Header.Get("Session-Id"))
+			require.Empty(t, req.Header.Get("Originator"))
+			require.Empty(t, req.Header.Get("X-Codex-Window-Id"))
+			require.Empty(t, req.Header.Get("OpenAI-Beta"))
+			require.NotContains(t, req.Header.Get("User-Agent"), "codex")
 			require.Equal(t, "requested", gjson.GetBytes(sent, "model").String())
 			require.Contains(t, string(sent), "complete prompt")
 			require.Contains(t, string(sent), "fixture_tool")
@@ -523,5 +528,302 @@ func TestCodexEvalMultiProtocolEndpointsAndOllamaCloudFallback(t *testing.T) {
 			require.ErrorContains(t, err, "No base URL configured", platform)
 			require.Empty(t, upstream.requests, platform)
 		}
+	})
+}
+
+func TestCodexEvalOfficialVsRelayHeadersAndSIWCStateGate(t *testing.T) {
+	turnBody := []byte(`{
+		"model":"gpt-5.4",
+		"stream":true,
+		"tool_choice":"auto",
+		"parallel_tool_calls":false,
+		"store":false,
+		"include":["reasoning.encrypted_content"],
+		"prompt_cache_key":"01a152e2-654d-7e50-8c11-f55f17d42b98",
+		"text":{"verbosity":"low"},
+		"reasoning":{"effort":"low","context":"all_turns"},
+		"client_metadata":{"thread_id":"01a152e2-654d-7e50-8c11-f55f17d42b98","turn_id":"turn-1","x-codex-turn-metadata":"{\"history_initialization\":\"new\"}"},
+		"input":[
+			{"type":"additional_tools","id":"at_1","role":"developer","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object"}}]},
+			{"type":"message","id":"msg_1","role":"developer","content":[{"type":"input_text","text":"base instructions"}],"internal_chat_message_metadata_passthrough":{"turn_id":"","create_time":0,"content_item_kinds":["model.base_instructions"]}},
+			{"type":"message","id":"msg_2","role":"developer","content":[{"type":"input_text","text":"Challenge instruction."},{"type":"input_text","text":"context"}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1","create_time":1,"content_item_kinds":["generic.developer_instructions","model.context"]}},
+			{"type":"message","id":"msg_3","role":"user","content":[{"type":"input_text","text":"Solve 21."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1","create_time":1,"content_item_kinds":["user.text"]}}
+		]
+	}`)
+	callerHeaders := http.Header{
+		"Accept":                                 {"text/event-stream"},
+		"Content-Type":                           {"application/json"},
+		"Originator":                             {"codex-tui"},
+		"User-Agent":                             {"codex-tui/0.163.0 (Debian 13.0.0; x86_64) xterm-ghostty (codex-tui; 0.163.0)"},
+		"Session-Id":                             {"01a152e2-654d-7e50-8c11-f55f17d42b98"},
+		"Thread-Id":                              {"01a152e2-654d-7e50-8c11-f55f17d42b98"},
+		"X-Client-Request-Id":                    {"01a152e2-654d-7e50-8c11-f55f17d42b98"},
+		"X-Codex-Window-Id":                      {"01a152e2-654d-7e50-8c11-f55f17d42b98:0"},
+		"X-Codex-Turn-Metadata":                  {`{"history_initialization":"new"}`},
+		"X-Codex-Beta-Features":                  {"remote_compaction_v2"},
+		"X-Openai-Internal-Codex-Responses-Lite": {"true"},
+	}
+	responsesSSE := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"21"}]}],"usage":{"input_tokens":8,"output_tokens":2}}}` + "\n\n"
+	chatSSE := "data: {\"id\":\"c1\",\"model\":\"gpt-5.4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"21\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}\n\ndata: [DONE]\n\n"
+	anthropicSSE := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"21\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+	for _, tc := range []struct {
+		name               string
+		baseURL            string
+		chat               bool
+		userAgent          string
+		overrides          map[string]any
+		wantOfficial       bool
+		wantUA             string
+		wantOverrideHeader string
+	}{
+		{name: "official-default-empty-responses", baseURL: "", wantOfficial: true},
+		{name: "official-explicit-responses", baseURL: "https://api.openai.com", wantOfficial: true},
+		{name: "official-port-443-responses", baseURL: "https://api.openai.com:443", wantOfficial: true},
+		{name: "official-uppercase-dot-chat", baseURL: "HTTPS://API.OPENAI.COM.", chat: true, wantOfficial: true},
+		{name: "official-explicit-ua-and-overrides", baseURL: "https://api.openai.com", userAgent: "account-ua/1.0", overrides: map[string]any{"user-agent": "override-ua/2.0", "x-custom": "yes"}, wantOfficial: true, wantUA: "override-ua/2.0", wantOverrideHeader: "yes"},
+		{name: "official-explicit-ua-without-override", baseURL: "https://api.openai.com", userAgent: "account-ua/1.0", wantOfficial: true, wantUA: "account-ua/1.0"},
+		{name: "lookalike-openai-host-keeps-codex", baseURL: "https://api.openai.com.evil.example", wantOfficial: false, wantUA: callerHeaders.Get("User-Agent")},
+		{name: "relay-responses-keeps-codex", baseURL: "https://relay.example.com/v1", wantOfficial: false, wantUA: callerHeaders.Get("User-Agent")},
+		{name: "relay-chat-keeps-codex", baseURL: "https://relay.example.com/v1", chat: true, wantOfficial: false, wantUA: callerHeaders.Get("User-Agent")},
+	} {
+		t.Run("openai-"+tc.name, func(t *testing.T) {
+			creds := map[string]any{"api_key": "sk-openai-fixture"}
+			if tc.baseURL != "" {
+				creds["base_url"] = tc.baseURL
+			}
+			if tc.userAgent != "" {
+				creds["user_agent"] = tc.userAgent
+			}
+			if tc.overrides != nil {
+				creds["header_override_enabled"] = true
+				creds["header_overrides"] = tc.overrides
+			}
+			account := &Account{
+				ID: 101, Name: tc.name, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
+				Credentials: creds,
+				Extra:       map[string]any{"openai_responses_supported": !tc.chat},
+			}
+			wire := responsesSSE
+			if tc.chat {
+				wire = chatSSE
+			}
+			repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{101: account}}}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, wire)}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+
+			resp, err := svc.SendCodexEvaluation(context.Background(), 101, turnBody, callerHeaders)
+			require.NoError(t, err)
+			out, err := io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+			require.NoError(t, err)
+			require.Contains(t, string(out), "response.completed")
+			require.Len(t, upstream.requests, 1)
+
+			req := upstream.requests[0]
+			sent, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.Equal(t, "Bearer sk-openai-fixture", req.Header.Get("Authorization"))
+			require.Equal(t, "application/json", req.Header.Get("Content-Type"))
+			require.Equal(t, "text/event-stream", req.Header.Get("Accept"))
+			require.Equal(t, tc.wantUA, req.Header.Get("User-Agent"))
+			if tc.wantOverrideHeader != "" {
+				require.Equal(t, []string{tc.wantOverrideHeader}, req.Header["x-custom"])
+			}
+			if tc.wantOfficial {
+				for _, forbidden := range []string{"Originator", "Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite", "OpenAI-Beta", "Version"} {
+					require.Empty(t, req.Header.Get(forbidden), "unexpected Codex header %s", forbidden)
+				}
+			} else {
+				require.Equal(t, "codex-tui", req.Header.Get("Originator"))
+				require.Equal(t, "01a152e2-654d-7e50-8c11-f55f17d42b98", req.Header.Get("Session-Id"))
+			}
+			if !tc.chat {
+				require.Equal(t, "additional_tools", gjson.GetBytes(sent, "input.0.type").String())
+				require.Equal(t, "Challenge instruction.", gjson.GetBytes(sent, "input.2.content.0.text").String())
+				require.Equal(t, "generic.developer_instructions", gjson.GetBytes(sent, "input.2.internal_chat_message_metadata_passthrough.content_item_kinds.0").String())
+				require.Equal(t, "turn-1", gjson.GetBytes(sent, "client_metadata.turn_id").String())
+			} else {
+				require.Contains(t, string(sent), "Challenge instruction.")
+				require.Contains(t, string(sent), "exec_command")
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name         string
+		platform     string
+		accountType  string
+		creds        map[string]any
+		wantStandard bool
+		wantUA       string
+	}{
+		{name: "official-empty-base", accountType: AccountTypeAPIKey, creds: map[string]any{"api_key": "sk-ant-1"}, wantStandard: true},
+		{name: "official-explicit", accountType: AccountTypeAPIKey, creds: map[string]any{"api_key": "sk-ant-1", "base_url": "https://api.anthropic.com"}, wantStandard: true},
+		{name: "official-port-443-with-override", accountType: AccountTypeAPIKey, creds: map[string]any{"api_key": "sk-ant-1", "base_url": "https://api.anthropic.com:443", "header_override_enabled": true, "header_overrides": map[string]any{"user-agent": "ant-override/1.0", "accept": "text/event-stream"}}, wantStandard: true, wantUA: "ant-override/1.0"},
+		{name: "lookalike-anthropic-host", accountType: AccountTypeAPIKey, creds: map[string]any{"api_key": "sk-ant-1", "base_url": "https://api.anthropic.com.evil.example"}, wantStandard: false},
+		{name: "custom-relay", accountType: AccountTypeAPIKey, creds: map[string]any{"api_key": "sk-ant-1", "base_url": "https://cc-relay.example.com"}, wantStandard: false},
+		{name: "multiprotocol-anthropic-with-empty-base", platform: PlatformDeepseek, accountType: AccountTypeAPIKey, creds: map[string]any{"api_key": "sk-ds-1", "api_protocol": APIProtocolAnthropic}, wantStandard: false},
+		{name: "oauth-account", accountType: AccountTypeOAuth, creds: map[string]any{"access_token": "ant-oauth-tok"}, wantStandard: false},
+		{name: "setup-token-account", accountType: AccountTypeSetupToken, creds: map[string]any{"access_token": "ant-setup-tok"}, wantStandard: false},
+	} {
+		t.Run("anthropic-"+tc.name, func(t *testing.T) {
+			antBody := []byte(strings.ReplaceAll(string(turnBody), `"gpt-5.4"`, `"claude-sonnet-4-6"`))
+			platform := tc.platform
+			if platform == "" {
+				platform = PlatformAnthropic
+			}
+			account := &Account{
+				ID: 202, Name: tc.name, Platform: platform, Type: tc.accountType, Concurrency: 1,
+				Credentials: tc.creds,
+			}
+			repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{202: account}}}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, anthropicSSE)}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+
+			resp, err := svc.SendCodexEvaluation(context.Background(), 202, antBody, callerHeaders)
+			require.NoError(t, err)
+			out, err := io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+			require.NoError(t, err)
+			require.Contains(t, string(out), "response.completed")
+			require.Len(t, upstream.requests, 1)
+
+			req := upstream.requests[0]
+			require.Equal(t, "application/json", req.Header.Get("Content-Type"))
+			require.Equal(t, "text/event-stream", req.Header.Get("Accept"))
+			require.Equal(t, "2023-06-01", req.Header.Get("anthropic-version"))
+			if tc.wantStandard {
+				require.Equal(t, "sk-ant-1", req.Header.Get("x-api-key"))
+				require.Empty(t, req.Header.Get("anthropic-beta"))
+				require.Empty(t, req.Header.Get("X-App"))
+				require.Empty(t, req.Header.Get("X-Stainless-Lang"))
+				require.Equal(t, tc.wantUA, req.Header.Get("User-Agent"))
+			} else {
+				require.NotEmpty(t, req.Header.Get("anthropic-beta"))
+				require.Equal(t, claude.DefaultHeaders()["X-App"], req.Header.Get("X-App"))
+				require.Contains(t, req.Header.Get("User-Agent"), "claude-cli")
+			}
+		})
+	}
+
+	t.Run("state-mutations-gateway-vs-separate-siwc-and-anthropic", func(t *testing.T) {
+		limitBody := `{"error":{"type":"usage_limit_reached","message":"quota hit","resets_in_seconds":60,"plan_type":"plus"}}`
+		authBody := `{"error":{"message":"invalid credential"}}`
+		siwcPayload := []byte(`{"model":"gpt-5","store":false,"stream":true,"input":[{"role":"user","content":"Reply with OK."}]}`)
+		siwcHeaders := http.Header{"User-Agent": {"cpa-siwc-check/0.4.7"}}
+
+		// 1. Official and relay OpenAI accounts mutate parent state on 401 and 429, without broad recovery on 200.
+		for _, baseURL := range []string{"https://api.openai.com", "https://relay.example.com/v1"} {
+			account := &Account{
+				ID: 301, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusError, ErrorMessage: "prior", Concurrency: 1,
+				Credentials: map[string]any{"api_key": "sk-gw", "base_url": baseURL},
+				Extra:       map[string]any{"openai_responses_supported": true},
+			}
+			repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{301: account}}}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{
+				newJSONResponse(200, responsesSSE),
+				newJSONResponse(401, authBody),
+				newJSONResponse(429, limitBody),
+			}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+
+			okResp, err := svc.SendCodexEvaluation(context.Background(), 301, turnBody, callerHeaders)
+			require.NoError(t, err)
+			require.NoError(t, okResp.Body.Close())
+			require.Zero(t, repo.clearedErrorID, "200 evaluation must not trigger broad recovery")
+
+			r401, err := svc.SendCodexEvaluation(context.Background(), 301, turnBody, callerHeaders)
+			require.NoError(t, err)
+			b401, _ := io.ReadAll(r401.Body)
+			_ = r401.Body.Close()
+			require.Equal(t, 401, r401.StatusCode)
+			require.Contains(t, string(b401), "invalid credential")
+			require.Equal(t, int64(301), repo.setErrorID)
+
+			r429, err := svc.SendCodexEvaluation(context.Background(), 301, turnBody, callerHeaders)
+			require.NoError(t, err)
+			b429, _ := io.ReadAll(r429.Body)
+			_ = r429.Body.Close()
+			require.Equal(t, 429, r429.StatusCode)
+			require.Contains(t, string(b429), "quota hit")
+			require.Equal(t, int64(301), repo.rateLimitedID)
+			require.NotNil(t, repo.rateLimitedAt)
+		}
+
+		// 2. Separate SIWC credential does NOT mutate parent account on 401 or 429.
+		siwcSeparate := &Account{
+			ID: 302, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 1,
+			Credentials: map[string]any{
+				"access_token": "parent-oauth-token",
+				"siwc":         map[string]any{"access_token": "distinct-siwc-token"},
+			},
+		}
+		siwcRepo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{302: siwcSeparate}}}
+		siwcUpstream := &queuedHTTPUpstream{responses: []*http.Response{
+			newJSONResponse(401, authBody),
+			newJSONResponse(429, limitBody),
+		}}
+		siwcSvc := &AccountTestService{accountRepo: siwcRepo, httpUpstream: siwcUpstream, cfg: &config.Config{}}
+
+		s401, err := siwcSvc.SendCodexEvaluation(context.Background(), 302, siwcPayload, siwcHeaders)
+		require.NoError(t, err)
+		sb401, _ := io.ReadAll(s401.Body)
+		_ = s401.Body.Close()
+		require.Equal(t, 401, s401.StatusCode)
+		require.Contains(t, string(sb401), "invalid credential")
+		require.Zero(t, siwcRepo.setErrorID)
+
+		s429, err := siwcSvc.SendCodexEvaluation(context.Background(), 302, siwcPayload, siwcHeaders)
+		require.NoError(t, err)
+		sb429, _ := io.ReadAll(s429.Body)
+		_ = s429.Body.Close()
+		require.Equal(t, 429, s429.StatusCode)
+		require.Contains(t, string(sb429), "quota hit")
+		require.Zero(t, siwcRepo.rateLimitedID)
+		require.Empty(t, siwcRepo.bulkUpdatedIDs)
+
+		// 3. SIWC probe using parent's own gateway OAuth token (no separate SIWC token) retains parent 401/429 handling.
+		siwcShared := &Account{
+			ID: 303, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 1,
+			Credentials: map[string]any{"access_token": "parent-oauth-token"},
+		}
+		sharedRepo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{303: siwcShared}}}
+		sharedUpstream := &queuedHTTPUpstream{responses: []*http.Response{
+			newJSONResponse(401, authBody),
+			newJSONResponse(429, limitBody),
+		}}
+		sharedSvc := &AccountTestService{accountRepo: sharedRepo, httpUpstream: sharedUpstream, cfg: &config.Config{}}
+		g401, err := sharedSvc.SendCodexEvaluation(context.Background(), 303, siwcPayload, siwcHeaders)
+		require.NoError(t, err)
+		_ = g401.Body.Close()
+		require.Equal(t, int64(303), sharedRepo.setErrorID)
+		g429, err := sharedSvc.SendCodexEvaluation(context.Background(), 303, siwcPayload, siwcHeaders)
+		require.NoError(t, err)
+		_ = g429.Body.Close()
+		require.Equal(t, int64(303), sharedRepo.rateLimitedID)
+
+		// 4. Anthropic 401 and 429 restore body with zero parent state writes.
+		antAccount := &Account{
+			ID: 304, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Concurrency: 1,
+			Credentials: map[string]any{"api_key": "sk-ant-gw", "base_url": "https://api.anthropic.com"},
+		}
+		antRepo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{304: antAccount}}}
+		antUpstream := &queuedHTTPUpstream{responses: []*http.Response{
+			newJSONResponse(401, authBody),
+			newJSONResponse(429, limitBody),
+		}}
+		antSvc := &AccountTestService{accountRepo: antRepo, httpUpstream: antUpstream, cfg: &config.Config{}}
+		antBody := []byte(strings.ReplaceAll(string(turnBody), `"gpt-5.4"`, `"claude-sonnet-4-6"`))
+		for _, wantCode := range []int{401, 429} {
+			ar, err := antSvc.SendCodexEvaluation(context.Background(), 304, antBody, callerHeaders)
+			require.NoError(t, err)
+			ab, _ := io.ReadAll(ar.Body)
+			_ = ar.Body.Close()
+			require.Equal(t, wantCode, ar.StatusCode)
+			require.NotEmpty(t, ab)
+		}
+		require.Zero(t, antRepo.setErrorID)
+		require.Zero(t, antRepo.rateLimitedID)
 	})
 }

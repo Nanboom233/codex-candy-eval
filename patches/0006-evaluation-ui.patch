@@ -2945,7 +2945,7 @@ index 0000000000000000000000000000000000000000..143ba9d5b3cd41fd42aa85a9eb8ae246
 +</html>
 diff --git a/frontend/src/views/admin/CodexEvalView.vue b/frontend/src/views/admin/CodexEvalView.vue
 new file mode 100644
-index 0000000000000000000000000000000000000000..ea5feaf17273e1ea0256c24793be989c65da8c27
+index 0000000000000000000000000000000000000000..fb815f2c7d15faf9149adb0b44432dcb6c05b628
 --- /dev/null
 +++ b/frontend/src/views/admin/CodexEvalView.vue
 @@ -0,0 +1,30 @@
@@ -2971,7 +2971,7 @@ index 0000000000000000000000000000000000000000..ea5feaf17273e1ea0256c24793be989c
 +const { t, locale } = useI18n()
 +const pageTheme = ref<'light' | 'dark'>(detectTheme())
 +// Resolve in the browser so a reverse proxy cannot discard the external port.
-+const embeddedUrl = computed(() => buildEmbeddedUrl('/codex-eval', undefined, undefined, pageTheme.value, locale.value))
++const embeddedUrl = computed(() => buildEmbeddedUrl('/codex-eval', undefined, undefined, pageTheme.value, locale.value, true))
 +let themeObserver: MutationObserver | null = null
 +onMounted(() => {
 +  themeObserver = new MutationObserver(() => { pageTheme.value = detectTheme() })

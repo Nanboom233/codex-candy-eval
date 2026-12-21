@@ -49,3 +49,43 @@ func TestCodexTurnDeveloperInstructions(t *testing.T) {
 		t.Fatalf("developer instructions must lead the first context message: %+v", first)
 	}
 }
+
+func TestCodexTurnUnmodifiedWireShape(t *testing.T) {
+	req, headers := codexTurn("auth-shape", "gpt-5.4", "medium", "Challenge instruction.", "Solve 21.")
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	input, ok := wire["input"].([]any)
+	if !ok || len(input) != 7 {
+		t.Fatalf("expected 1 additional_tools + 6 message items, got %d (%T)", len(input), wire["input"])
+	}
+	firstItem, _ := input[0].(map[string]any)
+	if firstItem["type"] != "additional_tools" || firstItem["role"] != "developer" || firstItem["tools"] == nil {
+		t.Fatalf("first input item must be additional_tools: %+v", firstItem)
+	}
+	for i := 1; i < len(input); i++ {
+		msg, _ := input[i].(map[string]any)
+		if msg["type"] != "message" || !strings.HasPrefix(msg["id"].(string), "msg_") || msg["internal_chat_message_metadata_passthrough"] == nil {
+			t.Fatalf("message item %d missing captured Codex fields: %+v", i, msg)
+		}
+	}
+	if wire["model"] != "gpt-5.4" || wire["stream"] != true || wire["store"] != false ||
+		wire["tool_choice"] != "auto" || wire["parallel_tool_calls"] != false ||
+		wire["prompt_cache_key"] != req.PromptCacheKey || wire["client_metadata"] == nil {
+		t.Fatalf("top-level captured fields altered: %+v", wire)
+	}
+	for _, key := range []string{
+		"Accept", "Content-Type", "Originator", "User-Agent", "Session-Id", "Thread-Id",
+		"X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata",
+		"X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite",
+	} {
+		if headers.Get(key) == "" {
+			t.Fatalf("missing caller Codex header %s", key)
+		}
+	}
+}
