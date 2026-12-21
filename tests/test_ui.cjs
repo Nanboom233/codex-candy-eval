@@ -7,7 +7,7 @@ if (!source) throw new Error("Set SUB2API_SOURCE to the patched native source tr
 const { JSDOM } = createRequire(path.resolve(source, "frontend/package.json"))("jsdom");
 const web = path.resolve(source, "backend/internal/codexeval/web");
 const read = (name) => fs.readFileSync(path.join(web, name), "utf8");
-assert.match(fs.readFileSync(path.join(web, "../web.go"), "utf8"), /const pluginVersion = "0\.4\.7"/);
+assert.match(fs.readFileSync(path.join(web, "../web.go"), "utf8"), /const pluginVersion = "0\.4\.9"/);
 const variants = [...fs.readFileSync(path.join(web, "../pelican.go"), "utf8").matchAll(/\{ID: "([^"]+)", Label: "([^"]+)", language: "[^"]+", Prompt: pelicanPreamble \+([\s\S]*?)\},/g)]
   .map(([, id, label, prompt]) => ({ id, label, prompt: "不使用任何工具，也不要创建或修改文件，直接在回复中完成以下任务：\n\n" +
     [...prompt.matchAll(/"(?:[^"\\]|\\.)*"/g)].map(([literal]) => JSON.parse(literal)).join("") }));
@@ -17,7 +17,7 @@ const settings = () => ({ enabled: false, group_id: 101, account_type: "all", ac
   min_wait_minutes: 15, max_wait_minutes: 35,
   include_patterns: [], exclude_patterns: [],
   adjust_priority: false, normal_priority: 10, degraded_priority: 99,
-  control_models: false, notify_enabled: true, degraded_remove_models: ["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.2-sol"],
+  control_models: false, notify_enabled: true, degraded_remove_models: ["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-astra", "gpt-6.2-astra", "gpt-6.3-astra"],
   ntfy_server: "https://ntfy.sh", ntfy_topic: "", ntfy_username: "", ntfy_password: "", bark_url: "",
   ntfy_password_configured: true, bark_url_configured: false });
 const idle = { phase: "idle", enabled: false, running: false, results: [] };
@@ -34,7 +34,7 @@ function harness(preferences = {}, { initializePage = false, api } = {}) {
   for (const [key, value] of Object.entries(preferences)) w.localStorage.setItem(key, value);
   w.eval([read("vendor/markdown-it.min.js"), read("vendor/markdown-it-cjk-friendly.min.js"),
     read("vendor/texmath.js"), read("vendor/temml.min.js"), read("storage.js"), read("credentials.js"), read("components.js"), read("catalog.js"),
-    read("candy.js"), read("fingerprint.js").replace('/*FINGERPRINT_CONFIG*/{}', JSON.stringify({ requests: 3, aliases: { "gpt-6.1-sol": "gpt-6-astra", "deepseek-flash": "deepseek-v4.1-flash-1017" } })),
+    read("candy.js"), read("fingerprint.js").replace("/*FINGERPRINT_REQUESTS*/3", "3"),
     read("pelican.js").replace("/*PELICAN_VARIANTS*/[]", JSON.stringify(variants)), read("siwc.js"), read("inspection.js"), initializePage
       ? read("app.js").replace("// Events and initialization.", "api = window.fixtureAPI;\n// Events and initialization.")
       : read("app.js").split("// Events and initialization.")[0], initializePage ? "" : `
@@ -138,7 +138,7 @@ function groupFixture() {
     assert.equal(detector.$("modeltrace-panel"), null);
     assert.equal(detector.$("fp-mode"), null);
     assert.equal(detector.$("fp-principle"), null);
-    const record = { model: "openai/gpt-6.1-sol", status: "partial", time: "2026-10-19T12:00:00Z", duration_ms: 10, concurrency: 3,
+    const record = { model: "openai/gpt-6.1-sol", model_match: true, status: "partial", time: "2026-10-19T12:00:00Z", duration_ms: 10, concurrency: 3,
       attribution: { decision: "partial", prediction: "gpt-6-astra", prediction_name: "GPT-6 Astra", probability: null, family_prediction_name: "GPT", used_outputs: 2,
         results: [{ display_name: "GPT-6 Astra", score: 1.2, probability: null }] },
       samples: [{ prompt: "fixture prompt", expected_count: 300, parsed_numbers: 200, attempts: 2, accepted: true, text: "fixture output" }] };
@@ -150,7 +150,7 @@ function groupFixture() {
     assert.equal(body.querySelectorAll(".fingerprint-summary > div").length, 3);
     assert.equal(body.querySelectorAll(".fingerprint-rank").length, 1);
     assert.equal(body.querySelectorAll("details.fingerprint-sample").length, 1);
-    assert.match(body.querySelector(".fingerprint-heading").textContent, /不计算归因概率/);
+    assert.match(body.querySelector(".fingerprint-heading").textContent, /有效回答不足三条，不计算归因概率/);
     const completed = { ...record, status: "completed", attribution: { ...record.attribution, decision: "", probability: 0.875,
       used_outputs: 3, results: [{ display_name: "GPT-6 Astra", probability: 0.875 }] } };
     assert.match(detector.h.fpOutcome(completed), /fingerprint-prediction/);
@@ -159,6 +159,14 @@ function groupFixture() {
     assert.equal(body.querySelector(".fingerprint-bar > span").style.width, "87.5%");
     assert.match(body.querySelector(".fingerprint-summary").textContent, /87.5%/);
     assert.match(body.querySelector(".fingerprint-summary").textContent, /3 \/ 3/);
+    const mismatch = { ...completed, model_match: false };
+    assert.match(detector.h.fpOutcome(mismatch), /与测试模型不一致/);
+    detector.h.showFingerprintDetail(mismatch);
+    assert.match(body.querySelector(".fingerprint-summary").textContent, /与测试模型不一致/);
+    assert.doesNotMatch(detector.h.fpOutcome({ ...completed, model_match: null }), /与测试模型/);
+    detector.h.showFingerprintDetail({ ...completed, attribution: { ...completed.attribution, probability: null, results: record.attribution.results } });
+    assert.match(body.querySelector(".fingerprint-heading").textContent, /未校准，不计算归因概率/);
+    assert.match(body.querySelector(".fingerprint-rank").textContent, /—/);
     detector.h.showFingerprintDetail({ ...record, status: "cancelled" });
     assert.ok(detector.$("fp-detail-body").textContent.includes("测试已停止"));
     assert.equal(detector.$("fp-detail-body").textContent.includes("候选模型排行"), false);

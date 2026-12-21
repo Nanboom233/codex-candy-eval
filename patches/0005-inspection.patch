@@ -1,9 +1,9 @@
 diff --git a/backend/internal/codexeval/inspection.go b/backend/internal/codexeval/inspection.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..406095f91a141db520695b16661b6781d3369b6e
+index 0000000000000000000000000000000000000000..c82d18af9c695ef19a6ca49d2d8ba31629fa0e14
 --- /dev/null
 +++ b/backend/internal/codexeval/inspection.go
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,830 @@
 +package codexeval
 +
 +import (
@@ -713,13 +713,14 @@ index 0000000000000000000000000000000000000000..406095f91a141db520695b16661b6781
 +					}
 +				}
 +				mu.Unlock()
-+				valid := len(results) == 1 && results[0].Attribution != nil && (results[0].Status == "completed" || results[0].Status == "partial") && results[0].Error == ""
++				valid := len(results) == 1 && results[0].Attribution != nil && results[0].ModelMatch != nil &&
++					(results[0].Status == "completed" || results[0].Status == "partial") && results[0].Error == ""
 +				errorText := "指纹归因结果不完整"
 +				if len(results) > 0 && results[0].Error != "" {
 +					errorText = results[0].Error
 +				}
 +				if valid {
-+					ok := FingerprintModelID(results[0].Model) == FingerprintModelID(results[0].Attribution.Prediction)
++					ok := *results[0].ModelMatch
 +					accumulated[id] = append(accumulated[id], ok)
 +				} else {
 +					failed[id] = true
@@ -891,7 +892,7 @@ index 0000000000000000000000000000000000000000..8429d5930514979f52f89abd01079653
 +}
 diff --git a/backend/internal/codexeval/inspection_settings.go b/backend/internal/codexeval/inspection_settings.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa06f6a5bda91ad83481d1eedcde67226abcfd0b
+index 0000000000000000000000000000000000000000..393cb25ad91283591613e46703f4cead0b9e5590
 --- /dev/null
 +++ b/backend/internal/codexeval/inspection_settings.go
 @@ -0,0 +1,180 @@
@@ -938,7 +939,7 @@ index 0000000000000000000000000000000000000000..aa06f6a5bda91ad83481d1eedcde6722
 +	return InspectionSettings{Model: "gpt-6.1-sol", Effort: "low", TestType: "candy", MaxTestsPerAccount: 3, MinWaitMinutes: 15, MaxWaitMinutes: 35,
 +		AccountType: "all", AccountPlan: "all", NormalPriority: 10, DegradedPriority: 99, NotifyEnabled: true, NtfyServer: "https://ntfy.sh",
 +		IncludePatterns: []string{}, ExcludePatterns: []string{},
-+		DegradedRemoveModels: []string{"gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.2-sol"}}
++		DegradedRemoveModels: []string{"gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-astra", "gpt-6.2-astra", "gpt-6.3-astra"}}
 +}
 +
 +func normalizePatternSlice(patterns []string) []string {

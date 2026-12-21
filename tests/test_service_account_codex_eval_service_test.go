@@ -335,7 +335,7 @@ func TestCodexEvalMultiProviderSendersAndSIWC(t *testing.T) {
 
 	t.Run("siwc-probe-oauth-and-siwc-token", func(t *testing.T) {
 		siwcBody := []byte(`{"model":"gpt-5","store":false,"stream":true,"input":[{"role":"user","content":"Reply with OK."}]}`)
-		siwcHeaders := http.Header{"User-Agent": []string{"cpa-siwc-check/0.4.7"}}
+		siwcHeaders := http.Header{"User-Agent": []string{"cpa-siwc-check/0.4.9"}}
 
 		oauthAccount := &Account{
 			ID: 51, Name: "codex-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
@@ -372,7 +372,7 @@ func TestCodexEvalMultiProviderSendersAndSIWC(t *testing.T) {
 		require.Len(t, upstream2.requests, 1)
 		require.Equal(t, "https://api.openai.com/v1/responses", upstream2.requests[0].URL.String())
 		require.Equal(t, "Bearer siwc-token-xyz", upstream2.requests[0].Header.Get("Authorization"))
-		require.Equal(t, "cpa-siwc-check/0.4.7", upstream2.requests[0].Header.Get("User-Agent"))
+		require.Equal(t, "cpa-siwc-check/0.4.9", upstream2.requests[0].Header.Get("User-Agent"))
 		boundPayload, err := io.ReadAll(upstream2.requests[0].Body)
 		require.NoError(t, err)
 		require.Equal(t, "gpt-5", gjson.GetBytes(boundPayload, "model").String())
@@ -711,7 +711,7 @@ func TestCodexEvalOfficialVsRelayHeadersAndSIWCStateGate(t *testing.T) {
 		limitBody := `{"error":{"type":"usage_limit_reached","message":"quota hit","resets_in_seconds":60,"plan_type":"plus"}}`
 		authBody := `{"error":{"message":"invalid credential"}}`
 		siwcPayload := []byte(`{"model":"gpt-5","store":false,"stream":true,"input":[{"role":"user","content":"Reply with OK."}]}`)
-		siwcHeaders := http.Header{"User-Agent": {"cpa-siwc-check/0.4.7"}}
+		siwcHeaders := http.Header{"User-Agent": {"cpa-siwc-check/0.4.9"}}
 
 		// 1. Official and relay OpenAI accounts mutate parent state on 401 and 429, without broad recovery on 200.
 		for _, baseURL := range []string{"https://api.openai.com", "https://relay.example.com/v1"} {

@@ -97,8 +97,8 @@ func TestCodexEvalRuntime(t *testing.T) {
 		}
 		return "selected", nil
 	})
-	if FingerprintModelID("openai/gpt-6.1-sol") != "gpt-6-astra" {
-		t.Fatalf("unexpected FingerprintModelID alias resolution: %s", FingerprintModelID("openai/gpt-6.1-sol"))
+	if got := fingerprintModelID("openai/gpt-6.1-sol", deepseekFlash); got != "gpt-6-astra" {
+		t.Fatalf("unexpected model alias: %s", got)
 	}
 	for _, kind := range []string{"candy", "fingerprint", "pelican", "siwc"} {
 		request := StartRequest{Type: kind, Targets: []Target{{1, 7}, {1, 7}, {1, 8}}, Model: "fixture", Effort: "none", Runs: 2}
