@@ -1,5 +1,5 @@
 diff --git a/backend/cmd/server/main.go b/backend/cmd/server/main.go
-index 8494713..7b59a69 100644
+index 31bcc32..500af7e 100644
 --- a/backend/cmd/server/main.go
 +++ b/backend/cmd/server/main.go
 @@ -16,6 +16,7 @@ import (
@@ -10,14 +10,23 @@ index 8494713..7b59a69 100644
  	"github.com/Wei-Shaw/sub2api/internal/config"
  	"github.com/Wei-Shaw/sub2api/internal/handler"
  	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-@@ -183,6 +184,7 @@ func runMainServer() {
- 	<-quit
- 
- 	log.Println("Shutting down server...")
-+	codexeval.StopInspection()
- 
- 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
- 	defer cancel()
+@@ -245,7 +246,15 @@ func runMainServer(rt *graceful.Runtime) {
+ 		if sig.Mode == graceful.ModeBlueGreenDrain {
+ 			rt.PrepareBlueGreenDrain(app.Server, sig)
+ 		}
+-		shutdownServer(app.Server, cfg.Server, sig, stopBackground)
++		shutdownServer(app.Server, cfg.Server, sig, func() {
++			go codexeval.StopInspection()
++			go codexeval.StopEvaluation()
++			if stopBackground != nil {
++				stopBackground()
++			}
++		})
++		codexeval.StopInspection()
++		codexeval.StopEvaluation()
+ 		log.Println("Server exited")
+ 	}
+ }
 diff --git a/backend/internal/server/router.go b/backend/internal/server/router.go
 index 8dcc7ab..b53e265 100644
 --- a/backend/internal/server/router.go

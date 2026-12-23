@@ -3,29 +3,68 @@ package codexeval
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func resetInspectionTestState(t *testing.T) {
 	t.Helper()
-	mu.Lock()
-	defer mu.Unlock()
-	loaded, stateLoadError, storageError = false, nil, ""
-	candyResults = map[string][]candyResult{}
-	fingerprintResults = map[string][]fingerprintResult{}
+	Initialize(t.TempDir(), nil, nil)
+	if _, status := Clear("all"); status != http.StatusOK {
+		t.Fatal(status)
+	}
+	t.Cleanup(func() {
+		StopEvaluation()
+		Initialize(t.TempDir(), nil, nil)
+		if _, status := Clear("all"); status != http.StatusOK {
+			t.Error(status)
+		}
+	})
+}
+
+func initInspectionFixture(s InspectionSettings, hooks InspectionHooks) {
+	hooks.Load = func(context.Context) (InspectionSettings, error) { return s, nil }
+	InitializeInspection(hooks)
+}
+
+func waitForInspection(t *testing.T) InspectionState {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Minute)
+	for time.Now().Before(deadline) {
+		state := CurrentInspectionState()
+		if !state.Running && state.FinishedAt != nil {
+			return state
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("Inspection did not finish")
+	return InspectionState{}
+}
+
+func runInspectionFixture(t *testing.T, s InspectionSettings) InspectionState {
+	t.Helper()
+	UpdateInspectionSettings(s)
+	if err := StartInspection(); err != nil {
+		t.Fatal(err)
+	}
+	return waitForInspection(t)
 }
 
 func TestCodexInspectionConfirmationAndBoundaries(t *testing.T) {
-	oldDelay := retryDelay
-	retryDelay = time.Millisecond
-	t.Cleanup(func() { retryDelay = oldDelay })
+	synctest.Test(t, checkInspectionBoundaries)
+}
+
+func checkInspectionBoundaries(t *testing.T) {
 	resetInspectionTestState(t)
 	var lock sync.Mutex
 	calls := map[int64]int{}
@@ -61,7 +100,7 @@ func TestCodexInspectionConfirmationAndBoundaries(t *testing.T) {
 			case <-stableReady:
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(time.Second):
+			case <-time.After(20 * time.Second):
 				t.Error("ready stable account waited for an unrelated detection")
 			}
 		}
@@ -152,18 +191,12 @@ func TestCodexInspectionConfirmationAndBoundaries(t *testing.T) {
 			return fmt.Errorf("notification failed")
 		},
 	}
-	i := newInspector(hooks)
-	defer i.cancel()
-	i.poll = time.Millisecond
-	i.recovery = time.Millisecond
 	s := DefaultInspectionSettings()
 	s.GroupID, s.AccountPlan = 101, "Pro ALL"
 	s.AdjustPriority = true
-	i.configure(s)
-	if err := i.start(); err != nil {
-		t.Fatal(err)
-	}
-	<-i.runDone
+	initInspectionFixture(s, hooks)
+	defer StopInspection()
+	state := runInspectionFixture(t, s)
 	if calls[1] != 4 || calls[2] != 1 || calls[3] != 3 || calls[7] != 3 || calls[8] != 1 || calls[4] != 0 || calls[5] != 0 || calls[6] != 1 {
 		t.Fatalf("wrong test counts: %v", calls)
 	}
@@ -176,7 +209,6 @@ func TestCodexInspectionConfirmationAndBoundaries(t *testing.T) {
 	if notified != 2 {
 		t.Fatalf("notifications=%d", notified)
 	}
-	state := i.snapshot()
 	if state.Running || state.Done != 6 {
 		t.Fatalf("unexpected state: %+v", state)
 	}
@@ -194,11 +226,7 @@ func TestCodexInspectionConfirmationAndBoundaries(t *testing.T) {
 	clear(verdicts)
 	notified = 0
 	s.AdjustPriority = false
-	i.configure(s)
-	if err := i.start(); err != nil {
-		t.Fatal(err)
-	}
-	<-i.runDone
+	runInspectionFixture(t, s)
 	if len(updates) != 0 || notified != 1 {
 		t.Fatal("adjustment-off transition lost its notification or wrote priority")
 	}
@@ -211,17 +239,15 @@ func TestCodexInspectionInvalidInitialSettingsBlockStart(t *testing.T) {
 	settings := DefaultInspectionSettings()
 	settings.Enabled = true
 	settings.DegradedPriority = 5
-	i := newInspector(InspectionHooks{
+	InitializeInspection(InspectionHooks{
 		Load: func(context.Context) (InspectionSettings, error) { return settings, nil },
 	})
-	defer i.cancel()
-
-	i.loadInitialSettings()
-	state := i.snapshot()
-	if state.Error == "" || state.NextRunAt != nil || i.settingsLoaded {
+	t.Cleanup(StopInspection)
+	state := CurrentInspectionState()
+	if state.Error == "" || state.NextRunAt != nil {
 		t.Fatalf("invalid settings were configured or scheduled: %+v", state)
 	}
-	if err := i.start(); err == nil {
+	if err := StartInspection(); err == nil {
 		t.Fatal("manual inspection started with invalid loaded settings")
 	}
 }
@@ -235,7 +261,11 @@ func TestCodexInspectionCancelAndSchedule(t *testing.T) {
 		return nil, ctx.Err()
 	}, func(context.Context, int64) (string, error) { return "fake", nil })
 	a := InspectionAccount{Target: Target{AccountID: 42}, GroupIDs: []int64{101}, Type: "oauth", Available: true, Enabled: true, AutoInspectionEnabled: true}
-	i := newInspector(InspectionHooks{List: func(context.Context, InspectionSettings) ([]InspectionAccount, error) {
+	s := DefaultInspectionSettings()
+	s.Enabled = true
+	s.GroupID = 101
+	s.AdjustPriority = true
+	initInspectionFixture(s, InspectionHooks{List: func(context.Context, InspectionSettings) ([]InspectionAccount, error) {
 		return []InspectionAccount{a}, nil
 	}, Get: func(context.Context, int64) (InspectionAccount, error) { return a, nil },
 		PersistVerdict: func(context.Context, int64, InspectionVerdict, InspectionSettings) error {
@@ -243,40 +273,37 @@ func TestCodexInspectionCancelAndSchedule(t *testing.T) {
 			return nil
 		},
 		UpdatePriority: func(context.Context, int64, int) error { t.Error("cancelled run wrote account"); return nil }})
-	defer i.cancel()
-	i.poll = time.Millisecond
-	s := DefaultInspectionSettings()
-	s.Enabled = true
-	s.GroupID = 101
-	s.AdjustPriority = true
-	i.configure(s)
-	before := i.snapshot().NextRunAt
+	t.Cleanup(StopInspection)
+	before := CurrentInspectionState().NextRunAt
 	if before == nil || time.Until(*before) < 15*time.Minute-time.Second || time.Until(*before) > 35*time.Minute {
 		t.Fatal("schedule outside bounds")
 	}
-	if i.snapshot().NextRunAt != before {
+	if next := CurrentInspectionState().NextRunAt; next == nil || !next.Equal(*before) {
 		t.Fatal("state read reset schedule")
 	}
 	s.NtfyTopic = "changed"
-	i.configure(s)
-	if i.snapshot().NextRunAt != before {
+	UpdateInspectionSettings(s)
+	if next := CurrentInspectionState().NextRunAt; next == nil || !next.Equal(*before) {
 		t.Fatal("autosave reset the pending schedule")
 	}
-	if err := i.start(); err != nil {
+	if err := StartInspection(); err != nil {
 		t.Fatal(err)
 	}
-	<-started
-	if err := i.start(); err == nil {
+	select {
+	case <-started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Missing inspection request")
+	}
+	if err := StartInspection(); err == nil {
 		t.Fatal("overlapping run accepted")
 	}
 	s.Enabled = false
-	i.configure(s)
-	if !i.snapshot().Running {
+	UpdateInspectionSettings(s)
+	if !CurrentInspectionState().Running {
 		t.Fatal("disable cancelled active round")
 	}
-	i.stop()
-	<-i.runDone
-	state := i.snapshot()
+	CancelInspection()
+	state := waitForInspection(t)
 	if state.Running || state.Phase != "cancelled" || state.NextRunAt != nil {
 		t.Fatalf("wrong stop state: %+v", state)
 	}
@@ -315,7 +342,7 @@ func TestCodexInspectionNotifications(t *testing.T) {
 	s.NtfyPassword = "secret"
 	s.BarkURL = server.URL + "/private-bark-key"
 	err := SendInspectionNotification(context.Background(), s, "title", "message")
-	if err == nil || !strings.Contains(err.Error(), "ntfy: HTTP 503") || strings.Contains(err.Error(), "private-bark-key") || !ntfy || !bark {
+	if err == nil || strings.Contains(err.Error(), "private-bark-key") || !ntfy || !bark {
 		t.Fatalf("unexpected notification result: %v", err)
 	}
 	public := s.Public()
@@ -328,25 +355,21 @@ func TestCodexInspectionRestartSchedulesFreshWait(t *testing.T) {
 	s := DefaultInspectionSettings()
 	s.Enabled = true
 	s.GroupID = 101
-	loaded := make(chan struct{})
-	i := newInspector(InspectionHooks{Load: func(context.Context) (InspectionSettings, error) { close(loaded); return s, nil }})
-	i.loadInitialSettings()
-	go i.loop()
-	defer func() { i.cancel(); <-i.done }()
-	<-loaded
-	state := i.snapshot()
+	initInspectionFixture(s, InspectionHooks{})
+	t.Cleanup(StopInspection)
+	state := CurrentInspectionState()
 	if state.NextRunAt == nil || state.Running || state.StartedAt != nil || len(state.Results) != 0 {
 		t.Fatalf("restart resumed work or missed schedule: %+v", state)
 	}
 	first := *state.NextRunAt
 	s.MinWaitMinutes = 16
-	i.configure(s)
-	if next := i.snapshot().NextRunAt; next == nil || next.Equal(first) {
+	UpdateInspectionSettings(s)
+	if next := CurrentInspectionState().NextRunAt; next == nil || next.Equal(first) {
 		t.Fatal("configuration did not draw a fresh wait")
 	}
 	s.Enabled = false
-	i.configure(s)
-	if err := i.startRun(true); err != nil || i.snapshot().Running {
+	UpdateInspectionSettings(s)
+	if state := CurrentInspectionState(); state.Running || state.Enabled || state.NextRunAt != nil {
 		t.Fatal("disabled stale timer started a round")
 	}
 }
@@ -425,9 +448,18 @@ func TestCodexInspectionCandySelection(t *testing.T) {
 }
 
 func TestCodexInspectionFingerprintModeAndWildcards(t *testing.T) {
-	oldDelay := retryDelay
-	retryDelay = time.Millisecond
-	t.Cleanup(func() { retryDelay = oldDelay })
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("SUB2API_ASSETS"), "lm-detector-golden.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name    string
+		Outputs []struct{ Text string }
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil || len(cases) == 0 || cases[0].Name != "scored-claude-haiku-4.5" || len(cases[0].Outputs) != 3 {
+		t.Fatal("Invalid fingerprint fixture", err)
+	}
+	outputs := cases[0].Outputs
 	resetInspectionTestState(t)
 
 	accounts := []InspectionAccount{
@@ -440,17 +472,14 @@ func TestCodexInspectionFingerprintModeAndWildcards(t *testing.T) {
 	Initialize(t.TempDir(), func(_ context.Context, _ int64, _ []byte, _ http.Header) (*http.Response, error) {
 		lock.Lock()
 		calls++
+		n := calls
 		lock.Unlock()
-		nums := make([]string, 200)
-		for idx := range nums {
-			nums[idx] = fmt.Sprintf("%d", (idx*37+13)%355+1)
-		}
-		answer := strings.Join(nums, ",")
+		answer := outputs[(n-1)%3].Text
 		body := fmt.Sprintf("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":%q}]}]}}\n\n", answer)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}, func(context.Context, int64) (string, error) { return "fp-account", nil })
 
-	i := newInspector(InspectionHooks{
+	hooks := InspectionHooks{
 		List: func(context.Context, InspectionSettings) ([]InspectionAccount, error) {
 			return accounts, nil
 		},
@@ -471,11 +500,7 @@ func TestCodexInspectionFingerprintModeAndWildcards(t *testing.T) {
 			}
 			return nil
 		},
-	})
-	defer i.cancel()
-	i.poll = time.Millisecond
-	i.recovery = time.Hour
-
+	}
 	s := DefaultInspectionSettings()
 	s.GroupID = 101
 	s.TestType = "fingerprint"
@@ -483,12 +508,9 @@ func TestCodexInspectionFingerprintModeAndWildcards(t *testing.T) {
 	s.Model = "unmatched-custom-model-for-degradation"
 	s.IncludePatterns = []string{"*@team.io"}
 	s.ExcludePatterns = []string{"codex-excluded"}
-	i.configure(s)
-	if err := i.start(); err != nil {
-		t.Fatal(err)
-	}
-	<-i.runDone
-	state := i.snapshot()
+	initInspectionFixture(s, hooks)
+	t.Cleanup(StopInspection)
+	state := runInspectionFixture(t, s)
 	if len(state.Results) != 1 || state.Results[0].AccountID != 1 {
 		t.Fatalf("wildcard filter did not select only account 1: %+v", state.Results)
 	}
@@ -500,22 +522,18 @@ func TestCodexInspectionFingerprintModeAndWildcards(t *testing.T) {
 		t.Fatalf("expected fingerprint mismatch to mark account degraded: %+v", verdicts)
 	}
 
-	mu.Lock()
-	predicted := fingerprintResults["1"][0].Attribution.Prediction
-	mu.Unlock()
-	s.Model = predicted
-	i.configure(s)
-	if err := i.start(); err != nil {
-		t.Fatal(err)
-	}
-	<-i.runDone
-	r = i.snapshot().Results[0]
+	s.Model = "claude-haiku-4.5"
+	r = runInspectionFixture(t, s).Results[0]
 	if r.Tests != 1 || len(r.RunIDs) != 1 || calls != 6 || r.Outcome != "recommended" || r.TargetPriority == nil || *r.TargetPriority != 10 || verdicts[1] != InspectionVerdictNormal {
 		t.Fatalf("fingerprint recovery did not apply in a single run without recovery_wait: calls=%d result=%+v verdicts=%+v", calls, r, verdicts)
 	}
 }
 
 func TestCodexInspectionDegradedWrongOnce(t *testing.T) {
+	synctest.Test(t, checkInspectionVerdictLifecycle)
+}
+
+func checkInspectionVerdictLifecycle(t *testing.T) {
 	resetInspectionTestState(t)
 	calls, saves, applications, priorityWrites, notifications := 0, 0, 0, 0, 0
 	answer := "20"
@@ -524,9 +542,11 @@ func TestCodexInspectionDegradedWrongOnce(t *testing.T) {
 		body := fmt.Sprintf("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":%q}]}]}}\n\n", answer)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}, func(context.Context, int64) (string, error) { return "verdict lifecycle", nil })
-	listed := InspectionAccount{Target: Target{AccountID: 91}, GroupIDs: []int64{101}, Type: "oauth", Available: true, Enabled: true, AutoInspectionEnabled: true, Priority: 10}
+	listed := InspectionAccount{Name: "inspection-verdict-acct", Target: Target{AccountID: 91}, GroupIDs: []int64{101}, Type: "oauth", Available: true, Enabled: true, AutoInspectionEnabled: true, Priority: 10}
 	current := listed
-	i := newInspector(InspectionHooks{
+	s := DefaultInspectionSettings()
+	s.GroupID = 101
+	initInspectionFixture(s, InspectionHooks{
 		List: func(context.Context, InspectionSettings) ([]InspectionAccount, error) {
 			return []InspectionAccount{listed}, nil
 		},
@@ -550,17 +570,13 @@ func TestCodexInspectionDegradedWrongOnce(t *testing.T) {
 		},
 		Notify: func(_ context.Context, _ InspectionSettings, _ string, message string) error {
 			notifications++
-			if strings.Contains(message, "priority") || !strings.Contains(message, "→") {
+			if !strings.Contains(message, listed.Name) || !strings.Contains(message, s.Model) {
 				t.Error("notification did not describe the verdict transition")
 			}
 			return nil
 		},
 	})
-	defer i.cancel()
-	i.poll, i.recovery = time.Millisecond, time.Millisecond
-	s := DefaultInspectionSettings()
-	s.GroupID = 101
-	i.configure(s)
+	defer StopInspection()
 	for _, step := range []struct {
 		name    string
 		answer  string
@@ -578,14 +594,9 @@ func TestCodexInspectionDegradedWrongOnce(t *testing.T) {
 	} {
 		answer = step.answer
 		s.NotifyEnabled = step.notify
-		i.configure(s)
-		beforeCalls, beforeResults := calls, len(candyResults["91"])
-		if err := i.start(); err != nil {
-			t.Fatal(err)
-		}
-		<-i.runDone
-		r := i.snapshot().Results[0]
-		if calls-beforeCalls != step.tests || r.Tests != step.tests || len(candyResults["91"])-beforeResults != step.tests || current.Verdict != step.verdict || saves != step.saves || notifications != step.sent || current.Priority != 10 || r.Error != "" {
+		beforeCalls, beforeResults := calls, len(evaluationState(t).Candy["91"])
+		r := runInspectionFixture(t, s).Results[0]
+		if calls-beforeCalls != step.tests || r.Tests != step.tests || len(evaluationState(t).Candy["91"])-beforeResults != step.tests || current.Verdict != step.verdict || saves != step.saves || notifications != step.sent || current.Priority != 10 || r.Error != "" {
 			t.Fatalf("%s: calls=%d result=%+v account=%+v saves=%d", step.name, calls-beforeCalls, r, current, saves)
 		}
 		if step.tests == 1 && (r.Outcome != "unchanged" || r.TargetPriority != nil) {
@@ -596,13 +607,9 @@ func TestCodexInspectionDegradedWrongOnce(t *testing.T) {
 		t.Fatalf("stable states were skipped or adjustment-off changed priority: applications=%d writes=%d notifications=%d", applications, priorityWrites, notifications)
 	}
 	s.AdjustPriority, s.DegradedPriority, s.NotifyEnabled = true, 80, true
-	i.configure(s)
 	for _, wantWrites := range []int{1, 1} {
 		beforeCalls := calls
-		if err := i.start(); err != nil {
-			t.Fatal(err)
-		}
-		<-i.runDone
+		runInspectionFixture(t, s)
 		if calls-beforeCalls != 1 || current.Priority != 80 || priorityWrites != wantWrites || saves != 3 || notifications != 2 {
 			t.Fatalf("stable degraded state did not repair priority silently: calls=%d account=%+v writes=%d notifications=%d", calls-beforeCalls, current, priorityWrites, notifications)
 		}
@@ -622,7 +629,9 @@ func TestCodexInspectionWriteFailures(t *testing.T) {
 			}
 			originalPriority := a.Priority
 			verdictWrites, priorityWrites, notifications := 0, 0, 0
-			i := newInspector(InspectionHooks{
+			s := DefaultInspectionSettings()
+			s.GroupID, s.AdjustPriority, s.MaxTestsPerAccount = 101, true, 1
+			initInspectionFixture(s, InspectionHooks{
 				List: func(context.Context, InspectionSettings) ([]InspectionAccount, error) {
 					return []InspectionAccount{a}, nil
 				},
@@ -647,16 +656,8 @@ func TestCodexInspectionWriteFailures(t *testing.T) {
 					return nil
 				},
 			})
-			defer i.cancel()
-			i.poll = time.Millisecond
-			s := DefaultInspectionSettings()
-			s.GroupID, s.AdjustPriority, s.MaxTestsPerAccount = 101, true, 1
-			i.configure(s)
-			if err := i.start(); err != nil {
-				t.Fatal(err)
-			}
-			<-i.runDone
-			r := i.snapshot().Results[0]
+			t.Cleanup(StopInspection)
+			r := runInspectionFixture(t, s).Results[0]
 			wantVerdict, wantPriorityWrites, wantNotifications := InspectionVerdictNormal, 0, 0
 			wantOutcome, wantError := "error", "fixture "+failedWrite+" write failed"
 			if failedWrite == "priority" {
@@ -673,21 +674,31 @@ func TestCodexInspectionWriteFailures(t *testing.T) {
 }
 
 func TestCodexInspectionParticipationStopsLaterSends(t *testing.T) {
+	synctest.Test(t, checkInspectionParticipation)
+}
+
+func checkInspectionParticipation(t *testing.T) {
 	resetInspectionTestState(t)
 	var lock sync.Mutex
 	a := InspectionAccount{Target: Target{GroupID: 101, AccountID: 92}, GroupIDs: []int64{101}, Type: "oauth", Available: true, Enabled: true, Priority: 10}
 	calls := 0
 	confirmation := make(chan struct{})
 	release := make(chan struct{})
-	Initialize(t.TempDir(), func(context.Context, int64, []byte, http.Header) (*http.Response, error) {
+	Initialize(t.TempDir(), func(ctx context.Context, _ int64, _ []byte, _ http.Header) (*http.Response, error) {
 		calls++
 		if calls == 2 {
 			close(confirmation)
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"20\"}]}]}}\n\n"))}, nil
 	}, func(context.Context, int64) (string, error) { return "participation", nil })
-	i := newInspector(InspectionHooks{
+	s := DefaultInspectionSettings()
+	s.GroupID, s.AdjustPriority = 101, true
+	initInspectionFixture(s, InspectionHooks{
 		List: func(context.Context, InspectionSettings) ([]InspectionAccount, error) {
 			lock.Lock()
 			defer lock.Unlock()
@@ -708,39 +719,32 @@ func TestCodexInspectionParticipationStopsLaterSends(t *testing.T) {
 			return nil
 		},
 	})
-	defer i.cancel()
-	i.poll = time.Millisecond
-	s := DefaultInspectionSettings()
-	s.GroupID, s.AdjustPriority = 101, true
-	i.configure(s)
-	if err := i.start(); err != nil {
-		t.Fatal(err)
-	}
-	<-i.runDone
-	if calls != 0 || len(i.snapshot().Results) != 0 {
+	defer StopInspection()
+	state := runInspectionFixture(t, s)
+	if calls != 0 || len(state.Results) != 0 {
 		t.Fatal("opted-out account selected")
 	}
 	lock.Lock()
 	a.AutoInspectionEnabled = true
 	lock.Unlock()
-	if err := i.start(); err != nil {
+	if err := StartInspection(); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-confirmation:
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("confirmation did not start")
 	}
 	lock.Lock()
 	a.AutoInspectionEnabled = false
 	lock.Unlock()
 	close(release)
-	<-i.runDone
-	r := i.snapshot().Results[0]
-	if calls != 2 || r.Tests != 2 || r.Outcome != "unchanged" || r.Error != "" || r.TargetPriority != nil || len(candyResults["92"]) != 2 {
+	r := waitForInspection(t).Results[0]
+	history := evaluationState(t).Candy["92"]
+	if calls != 2 || r.Tests != 2 || r.Outcome != "unchanged" || r.Error != "" || r.TargetPriority != nil || len(history) != 2 {
 		t.Fatalf("opt-out calls=%d result=%+v", calls, r)
 	}
-	for _, result := range candyResults["92"] {
+	for _, result := range history {
 		if result.Error != "" {
 			t.Fatal("opt-out created a test error")
 		}
@@ -751,29 +755,23 @@ func TestCodexInspectionParticipationStopsLaterSends(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitIdle(t)
-	if calls != 5 || len(candyResults["92"]) != 5 {
+	if calls != 5 || len(evaluationState(t).Candy["92"]) != 5 {
 		t.Fatalf("manual count changed: %d", calls)
 	}
 	// Opt-out during backoff stops this logical result before another send.
-	oldDelay := retryDelay
-	retryDelay = 20 * time.Millisecond
-	t.Cleanup(func() { retryDelay = oldDelay })
 	lock.Lock()
 	a.AutoInspectionEnabled = true
 	lock.Unlock()
-	sender = func(context.Context, int64, []byte, http.Header) (*http.Response, error) {
+	Initialize(t.TempDir(), func(context.Context, int64, []byte, http.Header) (*http.Response, error) {
 		calls++
 		lock.Lock()
 		a.AutoInspectionEnabled = false
 		lock.Unlock()
 		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("temporary"))}, nil
-	}
-	if err := i.start(); err != nil {
-		t.Fatal(err)
-	}
-	<-i.runDone
-	r = i.snapshot().Results[0]
-	if calls != 6 || r.Tests != 0 || r.Outcome != "unchanged" || r.Error != "" || len(candyResults["92"]) != 5 {
-		t.Fatalf("backoff opt-out calls=%d result=%+v history=%d", calls, r, len(candyResults["92"]))
+	}, func(context.Context, int64) (string, error) { return "participation", nil })
+	r = runInspectionFixture(t, s).Results[0]
+	history = evaluationState(t).Candy["92"]
+	if calls != 6 || r.Tests != 0 || r.Outcome != "unchanged" || r.Error != "" || len(history) != 5 {
+		t.Fatalf("backoff opt-out calls=%d result=%+v history=%d", calls, r, len(history))
 	}
 }

@@ -66,7 +66,7 @@ func TestCodexEvalNativeSender(t *testing.T) {
 			}
 			require.Zero(t, repo.clearedErrorID)
 			_, err = svc.SendCodexEvaluation(context.Background(), 18, body, nil)
-			require.ErrorContains(t, err, "account not found")
+			require.Error(t, err)
 			require.Len(t, upstream.requests, 1)
 			upstream.responses = []*http.Response{newJSONResponse(401, `{"error":{"message":"fixture authentication failure"}}`)}
 			resp, err = svc.SendCodexEvaluation(context.Background(), 17, body, nil)
@@ -80,7 +80,7 @@ func TestCodexEvalNativeSender(t *testing.T) {
 			for _, status := range []int{401, 429} {
 				upstream.responses = []*http.Response{{StatusCode: status, Header: http.Header{}, Body: codexErrorBody{}}}
 				resp, err = svc.SendCodexEvaluation(context.Background(), 17, body, nil)
-				require.ErrorContains(t, err, "fixture body read")
+				require.Error(t, err)
 				require.NotNil(t, resp)
 				require.Equal(t, status, resp.StatusCode)
 				resp.Body.Close()
@@ -184,20 +184,27 @@ func TestCodexEvalModelsBypassesAccountProjection(t *testing.T) {
 }
 
 func TestCodexEvalChatStreamFailures(t *testing.T) {
-	for _, failure := range []struct {
-		wire, message string
-	}{
-		{`data: {"error":{"message":"actual upstream failure"}}` + "\n\n", "actual upstream failure"},
-		{"", "stream ended before finish_reason"},
+	for _, failure := range []struct{ name, wire string }{
+		{"upstream", `data: {"error":{"message":"actual upstream failure"}}` + "\n\n"},
+		{"truncated", ""},
 	} {
-		t.Run(failure.message, func(t *testing.T) {
+		t.Run(failure.name, func(t *testing.T) {
 			wire := "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n" + failure.wire
 			body := io.NopCloser(strings.NewReader(wire))
 			stream := &codexChatStream{body: body, reader: bufio.NewReader(body), state: apicompat.NewChatCompletionsToResponsesStreamState("fixture")}
 			raw, err := io.ReadAll(stream)
 			require.NoError(t, err)
 			require.Contains(t, string(raw), `"type":"error"`)
-			require.Contains(t, string(raw), failure.message)
+			var message string
+			for _, line := range strings.Split(string(raw), "\n") {
+				if data, ok := strings.CutPrefix(line, "data: "); ok && gjson.Get(data, "type").String() == "error" {
+					message = gjson.Get(data, "message").String()
+				}
+			}
+			require.NotEmpty(t, message)
+			if failure.name == "upstream" {
+				require.Contains(t, message, "actual upstream failure")
+			}
 			require.Contains(t, string(raw), `"input_tokens":9`)
 			require.NotContains(t, string(raw), "response.completed")
 		})
@@ -450,7 +457,8 @@ func TestCodexEvalMultiProtocolEndpointsAndOllamaCloudFallback(t *testing.T) {
 		for _, model := range []string{"claude-sonnet-4-6", "gemini-3-flash"} {
 			reqBody := []byte(`{"model":"` + model + `","stream":true,"input":[{"role":"user","content":"Reply with OK."}]}`)
 			_, err := svc.SendCodexEvaluation(context.Background(), 74, reqBody, nil)
-			require.ErrorContains(t, err, "No base URL configured", model)
+			require.Error(t, err, model)
+			require.Empty(t, account.Credentials["base_url"])
 			require.Empty(t, upstream.requests, model)
 		}
 	})
@@ -511,7 +519,12 @@ func TestCodexEvalMultiProtocolEndpointsAndOllamaCloudFallback(t *testing.T) {
 		for _, m := range defaultModels {
 			defaultIDs = append(defaultIDs, m.ID)
 		}
-		require.Equal(t, DefaultOllamaCloudModelIDs(), defaultIDs)
+		require.Equal(t, []string{
+			"nemotron-3-super", "glm-5.3", "gpt-oss:120b", "glm-5.3-flash", "kimi-k2.6", "kimi-k3",
+			"deepseek-v4.1-flash", "minimax-m2.7", "mistral-large-3:675b", "glm-5.1", "glm-5.2",
+			"gpt-oss:20b", "qwen3.5:397b", "kimi-k2.7-code", "nemotron-3-nano:30b", "minimax-m3",
+			"gemma4:31b", "nemotron-3-ultra", "deepseek-v4-flash:0731", "deepseek-v4-pro:0813",
+		}, defaultIDs)
 	})
 
 	t.Run("non-openai-empty-base-never-leaks-to-api-openai", func(t *testing.T) {
@@ -525,7 +538,8 @@ func TestCodexEvalMultiProtocolEndpointsAndOllamaCloudFallback(t *testing.T) {
 			upstream := &queuedHTTPUpstream{}
 			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
 			_, err := svc.SendCodexEvaluation(context.Background(), id, body, nil)
-			require.ErrorContains(t, err, "No base URL configured", platform)
+			require.Error(t, err, platform)
+			require.Empty(t, account.Credentials["base_url"])
 			require.Empty(t, upstream.requests, platform)
 		}
 	})

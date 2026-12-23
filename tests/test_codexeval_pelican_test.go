@@ -32,8 +32,12 @@ func TestExtractHTML(t *testing.T) {
 			t.Fatalf("empty preferred block accepted: %q", got)
 		}
 	}
-	for _, variant := range pelicanVariants {
-		code := "<" + strings.Repeat("x", pelicanMaxCode-1)
+	for _, id := range []string{"original", "all-in-one"} {
+		variant, ok := findPelicanVariant(id)
+		if !ok {
+			t.Fatal(id)
+		}
+		code := "<" + strings.Repeat("x", (256<<10)-1)
 		page, err := variant.page(code)
 		if err != nil || !strings.HasSuffix(page, code) {
 			t.Fatalf("code boundary: %s %v", variant.ID, err)

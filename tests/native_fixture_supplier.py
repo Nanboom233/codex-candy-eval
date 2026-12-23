@@ -7,6 +7,8 @@ import time
 
 counts = collections.Counter()
 events = []
+MODELS = ("inspection-literal", "inspection-wrong", "inspection-degrade-a", "inspection-block",
+          "siwc-ok", "siwc-restricted", "fp-sample", "pelican-orig", "pelican-all")
 
 
 class Supplier(http.server.BaseHTTPRequestHandler):
@@ -24,13 +26,16 @@ class Supplier(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         if self.path == "/fixture/state":
             self.reply({"events": events})
             return
-        self.reply({"object": "list", "data": [{"id": "inspection-literal", "object": "model"}]})
+        if self.path == "/v1/models":
+            self.reply({"object": "list", "data": [{"id": model, "object": "model"} for model in MODELS]})
+            return
+        self.send_error(404)
 
-    def do_POST(self):
+    def do_POST(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.path.startswith(("/ntfy/", "/bark/")):
             path_parts = self.path.split("?", 1)[0].split("/")
@@ -41,31 +46,33 @@ class Supplier(http.server.BaseHTTPRequestHandler):
             self.reply(payload, status=notification_status)
             return
         body = json.loads(raw or b"{}")
-        raw_text = raw.decode(errors="replace")
         account = (self.headers.get("Authorization", "").removeprefix("Bearer fixture-")
                    or self.headers.get("x-api-key", "").removeprefix("fixture-")
                    or self.headers.get("x-goog-api-key", "").removeprefix("fixture-"))
         model = body.get("model") or self.path.split("/models/")[-1].split(":")[0]
+        if model not in MODELS:
+            self.send_error(404)
+            return
         events.append({"account": account, "model": model, "stream": body.get("stream"), "path": self.path})
         counts[account, model] += 1
         if model == "inspection-block":
             time.sleep(30)
-        if "355" in raw_text:
+        if model == "fp-sample":
             answer = ",".join(str((i * 37 + 13) % 355 + 1) for i in range(200))
-        elif "Reply with OK." in raw_text:
-            if account == "wrong" or "restricted" in model:
+        elif model in ("siwc-ok", "siwc-restricted"):
+            if account == "wrong" or model == "siwc-restricted":
                 self.reply({"error": {"code": "subscription_sharing_user_not_eligible",
                                       "message": "Your account is not eligible to use subscription sharing"}}, status=403)
                 return
             answer = "OK"
-        elif "鹈鹕" in raw_text and "```svg" in raw_text:
+        elif model == "pelican-all":
             answer = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"40\" fill=\"#38bdf8\"/><text x=\"50\" y=\"55\" text-anchor=\"middle\">21</text></svg>\n```"
-        elif "鹈鹕" in raw_text:
+        elif model == "pelican-orig":
             answer = "```html\n<!DOCTYPE html><html><body><svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"40\"/></svg></body></html>\n```"
         else:
             is_wrong = (
                 account == "wrong"
-                or "wrong" in model
+                or model == "inspection-wrong"
                 or (model == "inspection-degrade-a" and account == "a-only")
                 or (account == "mixed" and counts[account, model] != 2)
             )

@@ -164,10 +164,10 @@ index 480f0456732a37a8dae83e74c46c31dbc2b1cd26..ce2c31372f85b2d7be2ce022e23a1b84
  	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
 diff --git a/backend/internal/service/account_codex_eval_service.go b/backend/internal/service/account_codex_eval_service.go
 new file mode 100644
-index 0000000..74febc3
+index 0000000..a47477f
 --- /dev/null
 +++ b/backend/internal/service/account_codex_eval_service.go
-@@ -0,0 +1,1002 @@
+@@ -0,0 +1,1004 @@
 +package service
 +
 +import (
@@ -727,7 +727,9 @@ index 0000000..74febc3
 +	}
 +	if !isOAuth && credentialAccount.Platform == PlatformAnthropic && baseURL != "" && isOfficialAnthropicAPIBaseURL(baseURL) && shouldUseStandardAnthropicAPIKeyProbe(credentialAccount) {
 +		req.Header.Set("Accept", "text/event-stream")
-+		applyClaudeAccountTestHeaders(req, credentialAccount, authToken)
++		if err := s.applyClaudeAccountTestHeaders(req, credentialAccount, authToken, model); err != nil {
++			return nil, err
++		}
 +	} else {
 +		for k, v := range claude.DefaultHeaders() {
 +			req.Header.Set(k, v)

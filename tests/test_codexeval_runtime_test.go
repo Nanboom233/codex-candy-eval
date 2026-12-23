@@ -8,46 +8,67 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
+type evaluationSnapshot struct {
+	Active       []run
+	Candy        map[string][]candyResult
+	Fingerprint  map[string][]fingerprintResult
+	Pelican      map[string][]pelicanResult
+	SIWC         map[string][]siwcResult
+	StorageError string `json:"storage_error"`
+}
+
+func evaluationState(t *testing.T) evaluationSnapshot {
+	t.Helper()
+	raw, err := State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot evaluationSnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func evaluationRecord[T any](t *testing.T, kind, id string) T {
+	t.Helper()
+	raw, status := Record(kind, 7, id)
+	var result map[string]json.RawMessage
+	var record T
+	if status != 200 || json.Unmarshal(raw, &result) != nil || json.Unmarshal(result[kind], &record) != nil {
+		t.Fatalf("%s record %s: %d %s", kind, id, status, raw)
+	}
+	return record
+}
+
 func waitIdle(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		mu.Lock()
-		idle := len(active) == 0
-		mu.Unlock()
-		if idle {
+		if len(evaluationState(t).Active) == 0 {
 			return
 		}
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("workers did not exit")
 }
+
 func TestCodexEvalRuntime(t *testing.T) {
-	mu.Lock()
-	loaded = false
-	stateLoadError = nil
-	storageError = ""
-	candyResults = map[string][]candyResult{}
-	fingerprintResults = map[string][]fingerprintResult{}
-	pelicanResults = map[string][]pelicanResult{}
-	siwcResults = map[string][]siwcResult{}
-	mu.Unlock()
-	oldDelay := retryDelay
-	retryDelay = time.Millisecond
-	t.Cleanup(func() { retryDelay = oldDelay })
+	resetInspectionTestState(t)
 	started := make(chan struct{})
 	block := false
 	pelicanAnswer := "<html><svg></svg></html>"
 	var fingerprintCalls atomic.Int32
 	var resolveCalls, supplierCalls atomic.Int32
-	var lastPrompt string
 	send := func(ctx context.Context, id int64, body []byte, headers http.Header) (*http.Response, error) {
 		supplierCalls.Add(1)
 		if id != 7 {
@@ -62,30 +83,25 @@ func TestCodexEvalRuntime(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		var req map[string]any
-		_ = json.Unmarshal(body, &req)
-		answer := "21"
-		if input, ok := req["input"].([]any); ok && len(input) > 0 {
-			item, _ := input[len(input)-1].(map[string]any)
-			var last string
-			if contentList, ok := item["content"].([]any); ok && len(contentList) > 0 {
-				if first, ok := contentList[0].(map[string]any); ok {
-					last, _ = first["text"].(string)
-				}
-			} else if text, ok := item["content"].(string); ok {
-				last = text
+		var req struct{ Model string }
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, err
+		}
+		var answer string
+		switch req.Model {
+		case "fixture-candy":
+			answer = "21"
+		case "fixture-pelican-orig", "fixture-pelican-all":
+			answer = pelicanAnswer
+		case "fixture-fp":
+			answer = strings.Repeat("42,", 320)
+			if fingerprintCalls.Add(1) == 1 {
+				answer = "cannot answer"
 			}
-			if strings.Contains(last, "HTML") || strings.Contains(last, "完整的 SVG") {
-				lastPrompt = last
-				answer = pelicanAnswer
-			} else if strings.Contains(last, "355") {
-				answer = strings.Repeat("42,", 320)
-				if fingerprintCalls.Add(1) == 1 {
-					answer = "cannot answer"
-				}
-			} else if strings.Contains(last, "Reply with OK.") {
-				answer = "OK"
-			}
+		case "fixture-siwc":
+			answer = "OK"
+		default:
+			return nil, fmt.Errorf("unexpected model %q", req.Model)
 		}
 		data, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"status": "completed", "output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": answer}}}}, "usage": map[string]int{"input_tokens": 2, "output_tokens": 3}}})
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: " + string(data) + "\n\n"))}, nil
@@ -97,11 +113,8 @@ func TestCodexEvalRuntime(t *testing.T) {
 		}
 		return "selected", nil
 	})
-	if got := fingerprintModelID("openai/gpt-6.1-sol", deepseekFlash); got != "gpt-6-astra" {
-		t.Fatalf("unexpected model alias: %s", got)
-	}
-	for _, kind := range []string{"candy", "fingerprint", "pelican", "siwc"} {
-		request := StartRequest{Type: kind, Targets: []Target{{1, 7}, {1, 7}, {1, 8}}, Model: "fixture", Effort: "none", Runs: 2}
+	for kind, model := range map[string]string{"candy": "fixture-candy", "fingerprint": "fixture-fp", "pelican": "fixture-pelican-orig", "siwc": "fixture-siwc"} {
+		request := StartRequest{Type: kind, Targets: []Target{{1, 7}, {1, 7}, {1, 8}}, Model: model, Effort: "none", Runs: 2}
 		summary, err := Start(context.Background(), request)
 		if err != nil {
 			t.Fatal(err)
@@ -111,54 +124,51 @@ func TestCodexEvalRuntime(t *testing.T) {
 		}
 		waitIdle(t)
 	}
-	mu.Lock()
-	if len(candyResults["7"]) != 2 || !candyResults["7"][0].OK || candyResults["7"][0].GroupID != 1 || candyResults["7"][0].Effort != "none" {
-		t.Errorf("candy: %+v", candyResults)
+	state := evaluationState(t)
+	candy := state.Candy["7"]
+	if len(candy) != 2 || !candy[0].OK || candy[0].GroupID != 1 || candy[0].Effort != "none" {
+		t.Fatalf("candy: %+v", candy)
 	}
-	if len(fingerprintResults["7"]) != 1 || len(fingerprintResults["7"][0].Samples) != 3 || fingerprintResults["7"][0].Status != "completed" || fingerprintCalls.Load() != 4 || fingerprintResults["7"][0].InputTokens != 8 {
-		t.Errorf("fingerprint: %+v", fingerprintResults)
+	fps := state.Fingerprint["7"]
+	if len(fps) != 1 || fps[0].Samples != nil || fps[0].Status != "completed" || fingerprintCalls.Load() != 4 || fps[0].InputTokens != 8 {
+		t.Fatalf("fingerprint: %+v", fps)
 	}
-	if len(pelicanResults["7"]) != 1 || pelicanResults["7"][0].HTML == "" || pelicanResults["7"][0].Variant != "original" || lastPrompt != pelicanVariants[0].Prompt {
-		t.Errorf("pelican: %+v", pelicanResults)
+	fp := evaluationRecord[fingerprintResult](t, "fingerprint", fps[0].ID)
+	if len(fp.Samples) != 3 {
+		t.Fatalf("sample count: %d", len(fp.Samples))
 	}
-	if len(siwcResults["7"]) != 1 || siwcResults["7"][0].Status != "available" || siwcResults["7"][0].Model != "fixture" || siwcResults["7"][0].InputTokens != 2 || siwcResults["7"][0].OutputTokens != 3 {
-		t.Errorf("siwc: %+v", siwcResults)
+	pages := state.Pelican["7"]
+	if len(pages) != 1 || pages[0].HTML != "" || pages[0].Variant != "original" || evaluationRecord[pelicanResult](t, "pelican", pages[0].ID).HTML != pelicanAnswer {
+		t.Fatalf("pelican: %+v", pages)
 	}
-	sw := siwcResults["7"][0]
-	mu.Unlock()
-	if detail, status := Record("siwc", 7, sw.ID); status != 200 || !strings.Contains(string(detail), `"available"`) || !strings.Contains(string(detail), `"model":"fixture"`) {
-		t.Fatalf("siwc detail: %d %s", status, detail)
+	if sw := state.SIWC["7"]; len(sw) != 1 || sw[0].Status != "available" || sw[0].Model != "fixture-siwc" || sw[0].InputTokens != 2 || sw[0].OutputTokens != 3 || evaluationRecord[siwcResult](t, "siwc", sw[0].ID) != sw[0] {
+		t.Fatalf("siwc: %+v", sw)
 	}
 	resolved, sent := resolveCalls.Load(), supplierCalls.Load()
 	if _, err := Start(context.Background(), StartRequest{Type: "pelican", Targets: []Target{{1, 7}}, Model: "fixture", Variant: "unknown"}); err == nil || resolveCalls.Load() != resolved || supplierCalls.Load() != sent {
 		t.Fatal("unknown version reached account resolution or supplier")
 	}
 	pelicanAnswer = "```html\n<html>fallback</html>\n```\n```SVG\n<svg>composite</svg>\n```"
-	if _, err := Start(context.Background(), StartRequest{Type: "pelican", Targets: []Target{{1, 7}}, Model: "fixture", Variant: "all-in-one"}); err != nil {
-		t.Fatal(err)
+	runPelicanFixture := func(model, variant string) pelicanResult {
+		t.Helper()
+		if _, err := Start(t.Context(), StartRequest{Type: "pelican", Targets: []Target{{1, 7}}, Model: model, Variant: variant}); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t)
+		pages := evaluationState(t).Pelican["7"]
+		summary := pages[len(pages)-1]
+		if summary.Variant != variant || summary.HTML != "" {
+			t.Fatalf("pelican summary: %+v", summary)
+		}
+		return evaluationRecord[pelicanResult](t, "pelican", summary.ID)
 	}
-	waitIdle(t)
-	composite := pelicanResults["7"][1]
-	if composite.Variant != "all-in-one" || !strings.HasSuffix(composite.HTML, "<svg>composite</svg>") || lastPrompt != pelicanVariants[1].Prompt {
+	composite := runPelicanFixture("fixture-pelican-all", "all-in-one")
+	if composite.Variant != "all-in-one" || !strings.HasSuffix(composite.HTML, "<svg>composite</svg>") {
 		t.Fatalf("composite routing: %+v", composite)
 	}
-	state, _ := State()
-	if !strings.Contains(string(state), `"variant":"all-in-one"`) || strings.Contains(string(state), `"html":`) {
-		t.Fatalf("version summary: %s", state)
-	}
-	if detail, status := Record("pelican", 7, composite.ID); status != 200 || !strings.Contains(string(detail), `"variant":"all-in-one"`) || !strings.Contains(string(detail), `"html":`) {
-		t.Fatalf("version detail: %s", detail)
-	}
-	fp := fingerprintResults["7"][0]
-	if fp.summary().Samples != nil || len(fp.Samples) != 3 {
-		t.Fatal("summary changed stored samples")
-	}
-	if detail, status := Record("fingerprint", 7, fp.ID); status != 200 || !strings.Contains(string(detail), `"samples":[`) {
-		t.Fatalf("fingerprint detail: %s", detail)
-	}
-	for _, answer := range []string{"No HTML in this answer", "<html>" + strings.Repeat("x", pelicanMaxCode) + "</html>"} {
+	for _, answer := range []string{"No HTML in this answer", "<html>" + strings.Repeat("x", 256<<10) + "</html>"} {
 		pelicanAnswer = answer
-		result := evaluatePelican(credential{ID: "7", Target: Target{1, 7}, Name: "selected", ctx: context.Background()}, "fixture", "none", pelicanVariants[0])
+		result := runPelicanFixture("fixture-pelican-orig", "original")
 		if result.Status != "failed" || result.Error == "" || result.HTML != "" || result.Variant != "original" {
 			t.Fatalf("invalid HTML reported completed: %+v", result)
 		}
@@ -181,9 +191,8 @@ func TestCodexEvalRuntime(t *testing.T) {
 		t.Fatal("cancel not accepted")
 	}
 	waitIdle(t)
-	mu.Lock()
-	last := candyResults["7"][len(candyResults["7"])-1]
-	mu.Unlock()
+	candy = evaluationState(t).Candy["7"]
+	last := candy[len(candy)-1]
 	if last.Status != "cancelled" || last.OK {
 		t.Fatalf("cancel saved as success: %+v", last)
 	}
@@ -200,7 +209,7 @@ func TestCodexEvalRuntime(t *testing.T) {
 		t.Fatal("fingerprint cancel not accepted")
 	}
 	waitIdle(t)
-	if latest := fingerprintResults["7"][1]; latest.Status != "cancelled" || len(latest.Samples) != 1 {
+	if latest := evaluationRecord[fingerprintResult](t, "fingerprint", evaluationState(t).Fingerprint["7"][1].ID); latest.Status != "cancelled" || len(latest.Samples) != 1 {
 		t.Fatalf("fingerprint cancellation: %+v", latest)
 	}
 	summary, err = Start(context.Background(), StartRequest{Type: "pelican", Targets: []Target{{1, 7}}, Model: "fixture", Variant: "all-in-one"})
@@ -214,191 +223,309 @@ func TestCodexEvalRuntime(t *testing.T) {
 	}
 	Cancel(summary.Started[0].ID)
 	waitIdle(t)
-	if latest := pelicanResults["7"][2]; latest.Status != "cancelled" || latest.Variant != "all-in-one" {
+	pages = evaluationState(t).Pelican["7"]
+	if latest := pages[len(pages)-1]; latest.Status != "cancelled" || latest.Variant != "all-in-one" {
 		t.Fatalf("Pelican cancellation: %+v", latest)
 	}
-	// Exercise the same original atomic history path, including failed clear rollback.
-	mu.Lock()
-	for i := range 25 {
-		candyResults["7"] = appendRecent(candyResults["7"], last)
-		pelicanResults["7"] = appendRecent(pelicanResults["7"], pelicanResult{Variant: pelicanVariants[i%2].ID})
-	}
-	err = saveStateLocked()
-	mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var saved persistedState
-	raw, err := os.ReadFile(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = json.Unmarshal(raw, &saved); err != nil || len(saved.Results["7"]) != 20 || len(saved.Pelicans["7"]) != 20 || saved.Pelicans["7"][0].Variant == saved.Pelicans["7"][1].Variant {
-		t.Fatalf("history retention: %v", err)
-	}
-	oldPath := statePath
-	statePath = filepath.Join(t.TempDir(), "missing", "history.json")
-	_, status := Clear("candy")
-	if status != 500 || len(candyResults["7"]) != 20 {
-		t.Fatal("clear failure discarded history")
-	}
-	statePath = oldPath
-	legacy := `{"results":{"7":[{"account_id":7,"group_id":1,"run_id":"old-candy","model":"preserved","ok":true,"answer":"21"}]},"pelicans":{"7":[{"id":"old-pelican","account_id":7,"group_id":1,"run_id":"old-run","model":"preserved","html":"<html>old</html>"}]},"fingerprints":{"7":[{"attribution":"retired"}]},"modeltraces":{"7":[{"id":"retired"}]}}`
-	if err = os.WriteFile(statePath, []byte(legacy), 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	fingerprintResults = map[string][]fingerprintResult{}
-	loadState()
-	raw, err = os.ReadFile(statePath)
-	saved = persistedState{}
-	if err != nil || json.Unmarshal(raw, &saved) != nil {
-		t.Fatal("cannot read migrated history")
-	}
-	if saved.SchemaVersion != 3 || len(saved.Fingerprints) != 0 || strings.Contains(string(raw), "retired") || saved.Results["7"][0].RunID != "old-candy" || saved.Results["7"][0].Status != "" || saved.Results["7"][0].Attempts != 0 || saved.Pelicans["7"][0].HTML != "<html>old</html>" || saved.Pelicans["7"][0].Variant != "original" {
-		t.Fatalf("minimal migration changed retained records: %s", raw)
-	}
-	backup, err := os.ReadFile(filepath.Join(filepath.Dir(statePath), "history.v0.json"))
-	if err != nil || string(backup) != legacy {
-		t.Fatal("unversioned recovery copy changed original bytes")
-	}
-	if err := os.Remove(filepath.Join(filepath.Dir(statePath), "history.v0.json")); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	candyResults = map[string][]candyResult{}
-	pelicanResults = map[string][]pelicanResult{}
-	loadState()
-	if len(candyResults["7"]) != 1 || len(pelicanResults["7"]) != 1 {
-		t.Fatal("migrated records did not reload")
-	}
-	saved.SchemaVersion = 1
-	saved.Fingerprints = map[string][]fingerprintResult{"7": {fp}}
-	saved.Pelicans["7"][0].Variant = ""
-	v1, err := json.MarshalIndent(saved, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	v1Backup := filepath.Join(filepath.Dir(statePath), "history.v1.json")
-	if err := os.Mkdir(v1Backup, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(statePath, v1, 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	loadState()
-	_, status = Clear("all")
-	raw, _ = os.ReadFile(statePath)
-	if stateLoadError == nil || storageError == "" || status != 500 || string(raw) != string(v1) || len(fingerprintResults["7"]) != 1 || pelicanResults["7"][0].Variant != "original" {
-		t.Fatal("backup failure did not retain records and block writes")
-	}
-	if err := os.Remove(v1Backup); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(statePath+".tmp", 0700); err != nil {
-		t.Fatal(err)
-	}
-	stateLoadError, loaded = nil, false
-	loadState()
-	raw, _ = os.ReadFile(statePath)
-	backup, err = os.ReadFile(v1Backup)
-	if err != nil || string(backup) != string(v1) || string(raw) != string(v1) || storageError == "" || len(fingerprintResults["7"]) != 1 {
-		t.Fatal("failed migration save lost the original, copy, or memory records")
-	}
-	if err := os.Chmod(v1Backup, 0644); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	loadState()
-	raw, _ = os.ReadFile(statePath)
-	if err := json.Unmarshal(raw, &saved); err != nil || saved.SchemaVersion != 3 || saved.Pelicans["7"][0].Variant != "original" {
-		t.Fatal("schema-1 migration failed")
-	}
-	wantFingerprint, _ := json.Marshal(fp)
-	gotFingerprint, _ := json.Marshal(saved.Fingerprints["7"][0])
-	if string(gotFingerprint) != string(wantFingerprint) || saved.Results["7"][0].RunID != "old-candy" || saved.Pelicans["7"][0].HTML != "<html>old</html>" {
-		t.Fatal("schema-1 migration changed retained data")
-	}
-	if info, err := os.Stat(v1Backup); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatal("recovery copy permissions")
-	}
-	if err := os.Remove(v1Backup); err != nil {
-		t.Fatal(err)
-	}
-	// Test v2 -> v3 migration with history.v2.json backup.
-	saved.SchemaVersion = 2
-	saved.Pelicans["7"][0].Variant = "all-in-one"
-	v2, err := json.MarshalIndent(saved, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	v2Backup := filepath.Join(filepath.Dir(statePath), "history.v2.json")
-	if err := os.WriteFile(statePath, v2, 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	loadState()
-	raw, _ = os.ReadFile(statePath)
-	backup, err = os.ReadFile(v2Backup)
-	if err != nil || string(backup) != string(v2) {
-		t.Fatal("v2 backup did not preserve exact v2 bytes")
-	}
-	if info, err := os.Stat(v2Backup); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatal("v2 backup permissions")
-	}
-	if err := json.Unmarshal(raw, &saved); err != nil || saved.SchemaVersion != 3 || saved.Pelicans["7"][0].Variant != "all-in-one" {
-		t.Fatal("schema-2 to schema-3 migration failed")
-	}
-	if err := os.Remove(v2Backup); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	loadState()
-	if _, err := os.Stat(v2Backup); !os.IsNotExist(err) {
-		t.Fatal("schema-3 reload created a migration copy")
-	}
-	invalidMarker := `{"schema_version":null,"results":{"7":[]}}`
-	if err = os.WriteFile(statePath, []byte(invalidMarker), 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	loadState()
-	if len(candyResults["7"]) != 1 || storageError == "" {
-		t.Fatal("invalid marker replaced loaded history")
-	}
-	_, status = Clear("all")
-	raw, _ = os.ReadFile(statePath)
-	if status != 500 || string(raw) != invalidMarker {
-		t.Fatal("invalid marker was migrated or overwritten")
-	}
-	stateLoadError = nil
-	future := `{"schema_version":4}`
-	if err := os.WriteFile(statePath, []byte(future), 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	loadState()
-	_, status = Clear("all")
-	raw, _ = os.ReadFile(statePath)
-	if status != 500 || string(raw) != future {
-		t.Fatal("future schema was overwritten")
-	}
-	stateLoadError = nil
-	if err = os.WriteFile(statePath, []byte("null"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded = false
-	loadState()
-	_, status = Clear("all")
-	if status != 500 {
-		t.Fatal("corrupt history was overwritten")
-	}
-	raw, _ = os.ReadFile(statePath)
-	if string(raw) != "null" {
-		t.Fatal("original corrupt file changed")
+}
+
+func loadSeededHistory(t *testing.T, dir, scenario string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCodexHistoryLoad$")
+	cmd.Env = append(os.Environ(), "CODEX_HISTORY_DIR="+dir, "CODEX_HISTORY_CASE="+scenario)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v\n%s", scenario, err, output)
 	}
 }
+
+func TestCodexHistoryLoad(t *testing.T) {
+	dir := os.Getenv("CODEX_HISTORY_DIR")
+	if dir == "" {
+		return
+	}
+	Initialize(dir, nil, nil)
+	defer StopEvaluation()
+	state := evaluationState(t)
+	scenario := os.Getenv("CODEX_HISTORY_CASE")
+	switch scenario {
+	case "invalid", "backup", "save":
+		if state.StorageError == "" {
+			t.Fatal("Missing storage error")
+		}
+		if scenario != "invalid" && (len(state.Fingerprint["7"]) != 1 || state.Pelican["7"][0].Variant != "original") {
+			t.Fatal("Migration discarded records")
+		}
+		if _, status := Clear("all"); status != 500 {
+			t.Fatal(status)
+		}
+		return
+	}
+	if state.StorageError != "" {
+		t.Fatal(state.StorageError)
+	}
+	switch scenario {
+	case "match":
+		records := state.Fingerprint["7"]
+		if len(records) != 4 || records[3].ModelMatch != nil {
+			t.Fatal(records)
+		}
+		for i, want := range []bool{true, true, false} {
+			detail := evaluationRecord[fingerprintResult](t, "fingerprint", records[i].ID)
+			if got := records[i].ModelMatch; got == nil || *got != want || detail.ModelMatch == nil || *detail.ModelMatch != want {
+				t.Fatalf("record %d: want model_match=%t", i+1, want)
+			}
+		}
+	case "retention":
+		if len(state.Candy["7"]) != 20 || state.Candy["7"][0].RunID != "run-5" || len(state.Pelican["7"]) != 20 || state.Pelican["7"][0].Variant != "all-in-one" {
+			t.Fatal("Incorrect history window")
+		}
+		if _, status := Clear("siwc"); status != 200 {
+			t.Fatal(status)
+		}
+		path := filepath.Join(dir, "codex-eval", "history.json")
+		if err := os.Rename(path, path+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, status := Clear("candy"); status != 500 || len(evaluationState(t).Candy["7"]) != 20 || evaluationState(t).StorageError == "" {
+			t.Fatal("Failed clear discarded history")
+		}
+	case "original", "all-in-one":
+		if len(state.Candy["7"]) != 1 || state.Candy["7"][0].RunID != "old-candy" || len(state.Pelican["7"]) != 1 || state.Pelican["7"][0].Variant != scenario {
+			t.Fatal("Migration changed the history")
+		}
+		if evaluationRecord[pelicanResult](t, "pelican", "old-pelican").HTML != "<html>old</html>" {
+			t.Fatal("Migration changed the page")
+		}
+	default:
+		t.Fatal(scenario)
+	}
+}
+
+func TestCodexHistoryMigration(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "codex-eval")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "history.json")
+	seed := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(t *testing.T, name string) string {
+		t.Helper()
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode := info.Mode().Perm(); mode != 0600 {
+				t.Fatalf("%s: got mode %04o, want 0600", name, mode)
+			}
+		}
+		return string(data)
+	}
+	const records = `"results":{"7":[{"account_id":7,"group_id":1,"run_id":"old-candy","model":"preserved","ok":true,"answer":"21"}]},"pelicans":{"7":[{"id":"old-pelican","account_id":7,"group_id":1,"run_id":"old-run","model":"preserved","html":"<html>old</html>"`
+	for version := range 3 {
+		variant := "original"
+		data := "{" + records + `}]},"fingerprints":{"7":[{"attribution":"retired"}]},"modeltraces":{"7":[{"id":"retired"}]}}`
+		if version > 0 {
+			if version == 2 {
+				variant = "all-in-one"
+			}
+			data = fmt.Sprintf(`{"schema_version":%d,%s,"variant":"all-in-one"}]},"fingerprints":{"7":[{"id":"fp","model":"preserved","status":"completed"}]}}`, version, records)
+		}
+		seed(data)
+		backup := filepath.Join(root, fmt.Sprintf("history.v%d.json", version))
+		if version == 1 {
+			if err := os.Mkdir(backup, 0700); err != nil {
+				t.Fatal(err)
+			}
+			loadSeededHistory(t, dir, "backup")
+			if read(t, path) != data {
+				t.Fatal("Backup failure changed the source")
+			}
+			if err := os.Remove(backup); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(backup, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Run("save failure", func(t *testing.T) {
+				if err := os.Chmod(root, 0500); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := os.Chmod(root, 0700); err != nil {
+						t.Error(err)
+					}
+				}()
+				probe := filepath.Join(root, "write-probe")
+				if err := os.WriteFile(probe, nil, 0600); err == nil {
+					if err := os.Remove(probe); err != nil {
+						t.Fatal(err)
+					}
+					t.Skip("This process can create files in a directory with mode 0500.")
+				} else if !os.IsPermission(err) {
+					t.Fatal(err)
+				}
+				loadSeededHistory(t, dir, "save")
+				if read(t, backup) != data || read(t, path) != data {
+					t.Fatal("Migration save changed the source or backup")
+				}
+			})
+			if err := os.Chmod(backup, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		loadSeededHistory(t, dir, variant)
+		raw := read(t, path)
+		var saved persistedState
+		if json.Unmarshal([]byte(raw), &saved) != nil || saved.SchemaVersion != 3 || saved.Pelicans["7"][0].Variant != variant || saved.Results["7"][0].Status != "" || saved.Results["7"][0].Attempts != 0 || read(t, backup) != data {
+			t.Fatal(raw)
+		}
+		if version == 0 && (len(saved.Fingerprints) != 0 || strings.Contains(raw, "retired")) {
+			t.Fatal(raw)
+		}
+		if version > 0 && (saved.Fingerprints["7"][0].ID != "fp" || saved.Fingerprints["7"][0].Model != "preserved") {
+			t.Fatal(raw)
+		}
+		if err := os.Remove(backup); err != nil {
+			t.Fatal(err)
+		}
+		loadSeededHistory(t, dir, variant)
+		if _, err := os.Stat(backup); !os.IsNotExist(err) || read(t, path) != raw {
+			t.Fatal("Reload changed the migrated history")
+		}
+	}
+	for _, data := range []string{`{"schema_version":null,"results":{"7":[]}}`, `{"schema_version":4}`, "null"} {
+		seed(data)
+		loadSeededHistory(t, dir, "invalid")
+		if read(t, path) != data {
+			t.Fatal("Invalid history changed")
+		}
+	}
+	var candy, pages []string
+	for n := range 25 {
+		candy = append(candy, fmt.Sprintf(`{"run_id":"run-%d"}`, n))
+		pages = append(pages, fmt.Sprintf(`{"variant":%q}`, []string{"original", "all-in-one"}[n%2]))
+	}
+	seed(fmt.Sprintf(`{"schema_version":3,"results":{"7":[%s]},"pelicans":{"7":[%s]}}`, strings.Join(candy, ","), strings.Join(pages, ",")))
+	loadSeededHistory(t, dir, "retention")
+	var saved persistedState
+	if json.Unmarshal([]byte(read(t, path+".saved")), &saved) != nil || len(saved.Results["7"]) != 20 || len(saved.Pelicans["7"]) != 20 || saved.Pelicans["7"][1].Variant != "original" {
+		t.Fatal("Incorrect saved history window")
+	}
+}
+
+func TestStopEvaluationDuringResolve(t *testing.T) {
+	resetInspectionTestState(t)
+	sending, cancelled := make(chan struct{}), make(chan struct{})
+	resolving, release := make(chan struct{}), make(chan struct{})
+	finish := make(chan struct{})
+	var calls atomic.Int32
+	Initialize(t.TempDir(), func(ctx context.Context, id int64, _ []byte, _ http.Header) (*http.Response, error) {
+		calls.Add(1)
+		if id != 71 {
+			return nil, fmt.Errorf("unexpected worker for %d", id)
+		}
+		close(sending)
+		<-ctx.Done()
+		close(cancelled)
+		select {
+		case <-finish:
+		case <-t.Context().Done():
+		}
+		return nil, ctx.Err()
+	}, func(ctx context.Context, id int64) (string, error) {
+		if id == 72 {
+			close(resolving)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		return "selected", nil
+	})
+	t.Cleanup(StopEvaluation)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	first, err := Start(ctx, StartRequest{Type: "siwc", Targets: []Target{{1, 71}}})
+	if err != nil || len(first.Started) != 1 {
+		t.Fatalf("first start: %+v %v", first, err)
+	}
+	select {
+	case <-sending:
+	case <-ctx.Done():
+		t.Fatal("worker did not start")
+	}
+	var late StartSummary
+	var lateErr error
+	returned := make(chan struct{})
+	go func() {
+		late, lateErr = Start(ctx, StartRequest{Type: "siwc", Targets: []Target{{1, 72}}})
+		close(returned)
+	}()
+	select {
+	case <-resolving:
+	case <-ctx.Done():
+		t.Fatal("second start did not reach the resolver")
+	}
+	stopped := make(chan int, 1)
+	go func() {
+		StopEvaluation()
+		raw, err := State()
+		var state evaluationSnapshot
+		if err != nil || json.Unmarshal(raw, &state) != nil {
+			t.Error("Cannot read drain state", err)
+		}
+		stopped <- len(state.Active)
+	}()
+	select {
+	case <-cancelled:
+	case <-ctx.Done():
+		t.Fatal("shutdown did not cancel the first worker")
+	}
+	close(release)
+	select {
+	case <-returned:
+		if lateErr == nil || len(late.Started) != 0 {
+			t.Errorf("late start: %+v %v", late, lateErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("late start did not return")
+	}
+	state := evaluationState(t)
+	if len(state.Active) != 1 || state.Active[0].Target.AccountID != 71 || state.Active[0].Status != "cancelling" {
+		t.Error("only the first worker should remain during shutdown")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("shutdown returned before the worker finished")
+	default:
+	}
+	close(finish)
+	select {
+	case remaining := <-stopped:
+		postDrain := evaluationState(t)
+		if remaining != 0 || len(postDrain.Active) != 0 || len(postDrain.SIWC["72"]) != 0 || calls.Load() != 1 {
+			t.Fatalf("shutdown left %d workers after %d sends", remaining, calls.Load())
+		}
+	case <-ctx.Done():
+		t.Fatal("shutdown did not join the worker")
+	}
+}
+
 func TestCodexEvalStreamSemantics(t *testing.T) {
 	text := "event: usage\ndata: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":7}}}\n\n" +
 		"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"21\"}]}}\n\n" +
@@ -465,7 +592,7 @@ func TestSIWCClassifications(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			Initialize(t.TempDir(), func(_ context.Context, _ int64, body []byte, headers http.Header) (*http.Response, error) {
-				if headers.Get("User-Agent") != "cpa-siwc-check/"+pluginVersion {
+				if headers.Get("User-Agent") != "cpa-siwc-check/0.4.9" {
 					t.Fatalf("unexpected User-Agent: %s", headers.Get("User-Agent"))
 				}
 				return &http.Response{

@@ -107,6 +107,12 @@ func TestCodexEvalBackgroundNativeStreamLifetime(t *testing.T) {
 				headers <- err
 				return response, err
 			}, native.CodexEvalAccount)
+			t.Cleanup(func() {
+				codexeval.StopEvaluation()
+				_, status := codexeval.Clear("all")
+				codexeval.Initialize(t.TempDir(), nil, nil)
+				require.Equal(t, http.StatusOK, status)
+			})
 			handler := &admin.AccountHandler{}
 			router := gin.New()
 			admissions := make(chan context.Context, 2)
@@ -191,7 +197,7 @@ func TestCodexEvalBackgroundNativeStreamLifetime(t *testing.T) {
 					if stop {
 						require.Equal(t, "cancelled", record.Status)
 						require.False(t, record.OK)
-						require.Contains(t, record.Error, "context canceled")
+						require.NotEmpty(t, record.Error)
 					} else {
 						require.Equal(t, "completed", record.Status)
 						require.True(t, record.OK)

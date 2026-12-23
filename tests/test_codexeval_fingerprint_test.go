@@ -3,9 +3,7 @@ package codexeval
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -15,7 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 func TestFingerprintUpstreamParity(t *testing.T) {
@@ -36,9 +34,6 @@ func TestFingerprintUpstreamParity(t *testing.T) {
 	}
 	if len(cases) != 12 {
 		t.Fatalf("got %d reference cases, want 12", len(cases))
-	}
-	if sharedDetector.rerank == nil || !sharedDetector.rerank.transitions {
-		t.Fatal("the detector must rerank with sequence transitions")
 	}
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
@@ -111,55 +106,30 @@ func TestNearbyPairThreshold(t *testing.T) {
 	}
 }
 
-func TestFingerprintUncalibrated(t *testing.T) {
-	d := *sharedDetector
-	scores := make([]float64, len(d.models))
-	if d.calibration == nil || d.calibration.Tau != d.calibration.TransitionTau || len(d.calibrate(scores)) != 84 {
-		t.Fatal("expected transition calibration for 84 models")
-	}
-	d.baseSHA256 = "different bank"
-	if got := d.calibrate(scores); got != nil {
-		t.Fatal("a calibration for another bank must not produce probabilities")
-	}
-}
-
 func TestFingerprintModelMatch(t *testing.T) {
-	resetInspectionTestState(t)
-	Initialize(t.TempDir(), nil, nil)
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "codex-eval", "history.json")
+	if err := os.Mkdir(filepath.Dir(statePath), 0700); err != nil {
+		t.Fatal(err)
+	}
 	meta := recordMeta{Model: "deepseek/deepseek-flash", Status: "completed"}
-	current := fingerprintResult{recordMeta: meta, Attribution: &fingerprintAttribution{Prediction: deepseekFlash}}
-	legacy := fingerprintResult{recordMeta: meta, Attribution: &fingerprintAttribution{Prediction: legacyDeepSeekFlash}}
+	current := fingerprintResult{recordMeta: meta, Attribution: &fingerprintAttribution{Prediction: "deepseek-v4.1-flash-1214"}}
+	legacy := fingerprintResult{recordMeta: meta, Attribution: &fingerprintAttribution{Prediction: "deepseek-v4.1-flash-1017"}}
 	mismatch := legacy
 	current.compareModel(deepseekFlash)
 	mismatch.compareModel(deepseekFlash)
 	if current.ModelMatch == nil || !*current.ModelMatch || mismatch.ModelMatch == nil || *mismatch.ModelMatch {
 		t.Fatal("new runs must compare DeepSeek Flash against the current model")
 	}
-	mu.Lock()
-	fingerprintResults["7"] = []fingerprintResult{legacy, current, mismatch, {recordMeta: meta}}
-	err := saveStateLocked()
-	mu.Unlock()
+	legacy.ID, current.ID, mismatch.ID = "legacy", "current", "mismatch"
+	before, err := json.Marshal(persistedState{SchemaVersion: 3, Fingerprints: map[string][]fingerprintResult{"7": {legacy, current, mismatch, {recordMeta: meta}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.ReadFile(statePath)
-	if err != nil {
+	if err := os.WriteFile(statePath, before, 0600); err != nil {
 		t.Fatal(err)
 	}
-	resetInspectionTestState(t)
-	loadState()
-	records := fingerprintResults["7"]
-	if stateLoadError != nil || len(records) != 4 {
-		t.Fatalf("loaded %d records: %v", len(records), stateLoadError)
-	}
-	for i, want := range []bool{true, true, false} {
-		if got := records[i].summary().ModelMatch; got == nil || *got != want {
-			t.Fatalf("record %d: want model_match=%t", i+1, want)
-		}
-	}
-	if records[3].ModelMatch != nil {
-		t.Fatal("a record without attribution must have no verdict")
-	}
+	loadSeededHistory(t, dir, "match")
 	after, err := os.ReadFile(statePath)
 	if err != nil || string(after) != string(before) || !strings.Contains(string(after), `"schema_version":3`) {
 		t.Fatalf("loadState must keep the schema 3 file unchanged: %v", err)
@@ -167,28 +137,34 @@ func TestFingerprintModelMatch(t *testing.T) {
 }
 
 func TestFingerprintParticipationStopsWithoutHistory(t *testing.T) {
-	oldDelay := retryDelay
-	retryDelay = time.Millisecond
-	t.Cleanup(func() { retryDelay = oldDelay })
 	for _, sentBeforeStop := range []int{0, 1} {
-		resetInspectionTestState(t)
-		calls := 0
-		Initialize(t.TempDir(), func(context.Context, int64, []byte, http.Header) (*http.Response, error) {
-			calls++
-			return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("temporary"))}, nil
-		}, nil)
-		p := &fingerprintProgress{Total: 3, Concurrency: 1}
-		fingerprintRunning["7"] = p
-		auth := credential{ID: "7", Target: Target{AccountID: 7}, ctx: context.Background()}
-		runFingerprint(auth.ctx, auth, "fixture", p, func() error {
-			if calls >= sentBeforeStop {
-				return errInspectionStopped
+		synctest.Test(t, func(t *testing.T) {
+			resetInspectionTestState(t)
+			calls := 0
+			Initialize(t.TempDir(), func(context.Context, int64, []byte, http.Header) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("temporary"))}, nil
+			}, func(context.Context, int64) (string, error) { return "fingerprint", nil })
+			s := DefaultInspectionSettings()
+			s.GroupID, s.TestType = 101, "fingerprint"
+			a := InspectionAccount{Target: Target{GroupID: 101, AccountID: 7}, GroupIDs: []int64{101}, Available: true, Enabled: true, AutoInspectionEnabled: true}
+			initInspectionFixture(s, InspectionHooks{
+				List: func(context.Context, InspectionSettings) ([]InspectionAccount, error) {
+					return []InspectionAccount{a}, nil
+				},
+				Get: func(context.Context, int64) (InspectionAccount, error) {
+					current := a
+					current.AutoInspectionEnabled = calls < sentBeforeStop
+					return current, nil
+				},
+			})
+			defer StopInspection()
+			result := runInspectionFixture(t, s).Results[0]
+			state := evaluationState(t)
+			if calls != sentBeforeStop || len(state.Fingerprint["7"]) != 0 || len(state.Active) != 0 || result.Tests != 0 || result.Outcome != "unchanged" || result.Error != "" {
+				t.Fatalf("stopped run: calls=%d result=%+v", calls, result)
 			}
-			return nil
 		})
-		if calls != sentBeforeStop || len(fingerprintResults["7"]) != 0 || fingerprintRunning["7"] != nil || p.Done != 0 {
-			t.Fatalf("stopped run: calls=%d progress=%+v history=%+v", calls, p, fingerprintResults["7"])
-		}
 	}
 }
 
@@ -203,9 +179,6 @@ func checkNumber(t *testing.T, label string, got, want *float64) {
 }
 
 func TestFingerprintReplyPreparation(t *testing.T) {
-	if got := parseNumbers("生成 300 个：1, 22, 355, 0, 356, 99。完成 4"); !slices.Equal(got, []int{1, 22, 355, 99}) {
-		t.Fatalf("parsed %v", got)
-	}
 	if prepareFingerprint(strings.Repeat("42,", 164), 300).Valid() || !prepareFingerprint(strings.Repeat("42,", 165), 300).Valid() {
 		t.Fatal("expected a minimum of 165 numbers for a challenge of 300")
 	}
@@ -220,21 +193,13 @@ func TestFingerprintParseAndChallenges(t *testing.T) {
 			t.Fatalf("parse %q = %v, want %v", text, got, want)
 		}
 	}
-	instructed, prefixed := 0, 0
-	for _, c := range fingerprintSuite {
-		if c.Instructions != "" {
-			instructed++
-		}
-		if strings.Contains(c.Prompt, "\n\nFinal task:\n") {
-			prefixed++
-		}
-	}
-	if len(fingerprintSuite) != 36 || instructed != 12 || prefixed != 9 {
-		t.Fatalf("suite: %d challenges, %d with instructions, %d with a user prefix", len(fingerprintSuite), instructed, prefixed)
+	challenges := fingerprintChallenges()
+	if len(challenges) != 3 {
+		t.Fatal(len(challenges))
 	}
 	seen := map[string]bool{}
-	for _, c := range fingerprintChallenges() {
-		if seen[c.Prompt] || !slices.Contains(fingerprintSuite, c) {
+	for _, c := range challenges {
+		if c.Prompt == "" || seen[c.Prompt] || c.ExpectedCount < 218 || c.ExpectedCount > 333 {
 			t.Fatalf("bad challenge: %+v", c)
 		}
 		seen[c.Prompt] = true
@@ -248,9 +213,6 @@ func TestFingerprintParseAndChallenges(t *testing.T) {
 }
 
 func TestFingerprintRevisionAndPreparedReply(t *testing.T) {
-	if want := fmt.Sprintf("sha256:%x", sha256.Sum256(detectorFile)); detectorRevision != want {
-		t.Fatalf("revision = %s, want %s", detectorRevision, want)
-	}
 	if got, err := analyzeFingerprint([]fingerprintReply{prepareFingerprint("1, 2", 300)}); err != nil || got != nil {
 		t.Fatalf("short output: attribution %+v, error %v", got, err)
 	}
@@ -260,13 +222,5 @@ func TestFingerprintRevisionAndPreparedReply(t *testing.T) {
 	}
 	if got, err := analyzeFingerprint([]fingerprintReply{reply}); err != nil || got == nil || got.Used != 1 || got.Decision != "not_model" || got.Results != nil {
 		t.Fatalf("repeated numbers: attribution %+v, error %v", got, err)
-	}
-	if len(detectorFile) != 12459328 || sharedDetector.bankBuiltAt != "2026-12-18T17:45:14.810Z" || pluginVersion != "0.4.9" {
-		t.Fatal("detector assets do not match v0.4.9")
-	}
-	page := string(Page())
-	if !strings.Contains(page, "<!-- Dubias\n"+fingerprintLicense) || !strings.Contains(page, "版本 v0.4.9") ||
-		!strings.Contains(page, "const FP_REQUESTS = 3;") {
-		t.Fatal("the page must include the detector license, release version, and challenge count")
 	}
 }

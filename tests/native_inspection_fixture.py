@@ -2,6 +2,7 @@
 """Prepare the fixed native test container for local browser checks."""
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -41,14 +42,20 @@ def write_browser_state(work, origin, token, user):
     return path
 
 
-def resolve_built_binary(arch="amd64"):
+def resolve_built_binary(arch: str = "amd64") -> Path:
+    """Select the newest release for the container architecture before legacy files."""
     arch = "arm64" if arch in ("arm64", "aarch64") else "amd64"
     other = "amd64" if arch == "arm64" else "arm64"
+    for target in (arch, other):
+        releases: list[tuple[tuple[int, ...], Path]] = []
+        for base in (ROOT, ROOT.parent.parent):
+            for path in base.glob(f"dist/build/linux-{target}/sub2api-plugins-v*-linux-{target}"):
+                match = re.fullmatch(rf"sub2api-plugins-v(\d+)\.(\d+)\.(\d+)-linux-{target}", path.name)
+                if match and path.is_file():
+                    releases.append((tuple(map(int, match.groups())), path))
+        if releases:
+            return max(releases, key=lambda release: release[0])[1]
     candidates = [
-        ROOT / f"dist/build/linux-{arch}/sub2api-plugins-v0.2.30-linux-{arch}",
-        ROOT.parent.parent / f"dist/build/linux-{arch}/sub2api-plugins-v0.2.30-linux-{arch}",
-        ROOT / f"dist/build/linux-{other}/sub2api-plugins-v0.2.30-linux-{other}",
-        ROOT.parent.parent / f"dist/build/linux-{other}/sub2api-plugins-v0.2.30-linux-{other}",
         ROOT / "dist/build/sub2api-plugins",
         ROOT.parent.parent / "dist/build/sub2api-plugins",
     ]
@@ -146,7 +153,7 @@ def main():
     environment = dict(item.split("=", 1) for item in current["Config"]["Env"] if "=" in item)
     bindings = current["HostConfig"]["PortBindings"]["8080/tcp"]
     origin = "http://127.0.0.1:" + bindings[0]["HostPort"]
-    work = Path(tempfile.mkdtemp(prefix="sub2api-inspection-fixture-", dir="/tmp"))
+    work = Path(tempfile.mkdtemp(prefix=f"{CONTAINER}-", dir="/tmp"))
     for mount in current["Mounts"]:
         if mount["Destination"] == "/app/data" and mount["Type"] == "bind":
             Path(mount["Source"]).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -190,7 +197,6 @@ def main():
         raise RuntimeError("Application startup timed out. Inspect the retained container logs.")
     email, password = environment["ADMIN_EMAIL"], environment["ADMIN_PASSWORD"]
     token = api("/api/v1/auth/login", "POST", {"email": email, "password": password}, auth=False)["access_token"]
-    private_file(work / "browser-login.json", json.dumps({"origin": origin, "email": email, "password": password, "token": token, "container": CONTAINER}))
     storage_state = write_browser_state(work, origin, token, api("/api/v1/auth/me"))
     compliance = api("/api/v1/admin/compliance")
     if compliance["required"]:
@@ -213,7 +219,6 @@ def main():
     api(settings_path, "PUT", settings)
     version = docker("exec", CONTAINER, "/app/sub2api", "-version").decode().strip()
     print("Reusable fixture ready: " + origin)
-    print("Browser credentials: " + str(work / "browser-login.json"))
     print("Browser storage state: " + str(storage_state))
     print("Group fixture manifest: " + str(group_manifest))
     print("Runtime version: " + version)

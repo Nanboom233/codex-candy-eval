@@ -12,6 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	verdictKey = "codex_eval_inspection_verdict"
+	removedKey = "codex_eval_inspection_removed_models"
+)
+
 type codexInspectionModelRepo struct {
 	*upstreamBillingProbeAccountRepo
 	updates, merges int
@@ -70,7 +75,7 @@ func newCodexInspectionModelFixture(mapping map[string]any) (*AccountTestService
 	a := &Account{ID: 20, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
 		Credentials: map[string]any{"api_key": "fixture-key", "base_url": "https://fixture.invalid", "model_mapping": mapping,
 			"compact_model_mapping": map[string]any{"compact": "target"}},
-		Extra: map[string]any{"unrelated": true, codexInspectionVerdict: "normal"}}
+		Extra: map[string]any{"unrelated": true, verdictKey: "normal"}}
 	r := &codexInspectionModelRepo{upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{20: a}}}
 	return &AccountTestService{accountRepo: r}, r
 }
@@ -97,8 +102,8 @@ func TestCodexInspectionModelTransitions(t *testing.T) {
 			a := repo.accounts[20]
 			require.Equal(t, 1, repo.updates)
 			require.Zero(t, repo.merges)
-			require.Equal(t, []string{"gpt-6.1-sol"}, a.Extra[codexInspectionRemovedModels])
-			require.Equal(t, "degraded", a.Extra[codexInspectionVerdict])
+			require.Equal(t, []string{"gpt-6.1-sol"}, a.Extra[removedKey])
+			require.Equal(t, "degraded", a.Extra[verdictKey])
 			require.Equal(t, "gpt-6.1-sol", before.Credentials["model_mapping"].(map[string]any)["gpt-6.1-sol"])
 			require.True(t, a.Schedulable)
 			if final {
@@ -119,23 +124,23 @@ func TestCodexInspectionModelTransitions(t *testing.T) {
 			require.NoError(t, svc.PersistCodexInspectionVerdict(ctx, 20, codexeval.InspectionVerdictDegraded, s))
 			a = repo.accounts[20]
 			require.Equal(t, 2, repo.updates, "stable degradation must apply newly available identity entries")
-			require.Equal(t, []string{"gpt-6.1-sol", "gpt-6-sol"}, a.Extra[codexInspectionRemovedModels])
+			require.Equal(t, []string{"gpt-6.1-sol", "gpt-6-sol"}, a.Extra[removedKey])
 			a.Credentials["model_mapping"].(map[string]any)["gpt-6-sol"] = "gpt-6-sol"
 			require.NoError(t, svc.PersistCodexInspectionVerdict(ctx, 20, codexeval.InspectionVerdictDegraded, s))
 			a = repo.accounts[20]
-			require.Equal(t, []string{"gpt-6.1-sol", "gpt-6-sol"}, a.Extra[codexInspectionRemovedModels], "repeated removals must not duplicate saved names")
+			require.Equal(t, []string{"gpt-6.1-sol", "gpt-6-sol"}, a.Extra[removedKey], "repeated removals must not duplicate saved names")
 			// Native JSON reads return an interface slice.
-			a.Extra[codexInspectionRemovedModels] = []any{"gpt-6.1-sol", "gpt-6-sol"}
+			a.Extra[removedKey] = []any{"gpt-6.1-sol", "gpt-6-sol"}
 			if !final {
-				a.Extra[codexInspectionVerdict] = "normal"
+				a.Extra[verdictKey] = "normal"
 			}
 			s.ControlModels = false
 			s.DegradedRemoveModels = []string{"changed-global-model"}
 			require.NoError(t, svc.PersistCodexInspectionVerdict(ctx, 20, codexeval.InspectionVerdictNormal, s))
 			a = repo.accounts[20]
 			require.Equal(t, 4, repo.updates)
-			require.Empty(t, a.Extra[codexInspectionRemovedModels])
-			require.Equal(t, "normal", a.Extra[codexInspectionVerdict])
+			require.Empty(t, a.Extra[removedKey])
+			require.Equal(t, "normal", a.Extra[verdictKey])
 			require.NotContains(t, a.GetModelMapping(), "blacklist")
 			if final {
 				require.Equal(t, "gpt-6.1-sol", a.GetModelMapping()["gpt-6.1-sol"])
@@ -180,8 +185,8 @@ func TestCodexInspectionModelSkips(t *testing.T) {
 			require.Zero(t, repo.updates)
 			require.Equal(t, 1, repo.merges)
 			require.Equal(t, credentials, a.Credentials)
-			require.NotContains(t, a.Extra, codexInspectionRemovedModels)
-			require.Equal(t, "degraded", a.Extra[codexInspectionVerdict])
+			require.NotContains(t, a.Extra, removedKey)
+			require.Equal(t, "degraded", a.Extra[verdictKey])
 		})
 	}
 }
@@ -194,8 +199,8 @@ func TestCodexInspectionModelWriteFailure(t *testing.T) {
 	require.ErrorContains(t, svc.PersistCodexInspectionVerdict(context.Background(), 20, codexeval.InspectionVerdictDegraded, s), "fixture account update failure")
 	a := repo.accounts[20]
 	require.Equal(t, map[string]any{"gpt-6.1-sol": "gpt-6.1-sol"}, a.Credentials["model_mapping"])
-	require.Equal(t, "normal", a.Extra[codexInspectionVerdict])
-	require.NotContains(t, a.Extra, codexInspectionRemovedModels)
+	require.Equal(t, "normal", a.Extra[verdictKey])
+	require.NotContains(t, a.Extra, removedKey)
 	require.Zero(t, repo.merges)
 }
 
@@ -232,10 +237,10 @@ func TestCodexInspectionConcurrentAccountChanges(t *testing.T) {
 				case "priority":
 					require.Equal(t, 7, repo.accounts[20].Priority)
 				}
-				require.Equal(t, "degraded", repo.accounts[20].Extra[codexInspectionVerdict])
+				require.Equal(t, "degraded", repo.accounts[20].Extra[verdictKey])
 			} else {
 				require.ErrorIs(t, err, errCodexInspectionAccountChanged)
-				require.Equal(t, "normal", repo.accounts[20].Extra[codexInspectionVerdict])
+				require.Equal(t, "normal", repo.accounts[20].Extra[verdictKey])
 				require.Equal(t, "gpt-6.1-sol", repo.accounts[20].Credentials["model_mapping"].(map[string]any)["gpt-6.1-sol"])
 			}
 		})

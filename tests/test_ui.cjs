@@ -7,11 +7,10 @@ if (!source) throw new Error("Set SUB2API_SOURCE to the patched native source tr
 const { JSDOM } = createRequire(path.resolve(source, "frontend/package.json"))("jsdom");
 const web = path.resolve(source, "backend/internal/codexeval/web");
 const read = (name) => fs.readFileSync(path.join(web, name), "utf8");
-assert.match(fs.readFileSync(path.join(web, "../web.go"), "utf8"), /const pluginVersion = "0\.4\.9"/);
-const variants = [...fs.readFileSync(path.join(web, "../pelican.go"), "utf8").matchAll(/\{ID: "([^"]+)", Label: "([^"]+)", language: "[^"]+", Prompt: pelicanPreamble \+([\s\S]*?)\},/g)]
-  .map(([, id, label, prompt]) => ({ id, label, prompt: "不使用任何工具，也不要创建或修改文件，直接在回复中完成以下任务：\n\n" +
-    [...prompt.matchAll(/"(?:[^"\\]|\\.)*"/g)].map(([literal]) => JSON.parse(literal)).join("") }));
-assert.equal(variants.length, 2, "Load the native shared Pelican definitions");
+const variants = [
+  { id: "original", label: "HTML fixture", prompt: "fixture-original" },
+  { id: "all-in-one", label: "SVG fixture", prompt: "fixture-composite" },
+];
 const settings = () => ({ enabled: false, group_id: 101, account_type: "all", account_plan: "all", enabled_only: false,
   model: "saved/literal", effort: "low", test_type: "candy", max_tests_per_account: 3,
   min_wait_minutes: 15, max_wait_minutes: 35,
@@ -24,32 +23,74 @@ const idle = { phase: "idle", enabled: false, running: false, results: [] };
 const emptyState = () => ({ active: [], candy: {}, fingerprint: {}, pelican: {}, siwc: {} });
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-function harness(preferences = {}, { initializePage = false, api } = {}) {
+function harness(fixture, preferences = {}) {
   const dom = new JSDOM(read("ui.html"), { url: "http://127.0.0.1:60198/codex-eval", runScripts: "outside-only" });
   const w = dom.window;
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.CSS = { escape: (value) => String(value).replace(/[^a-zA-Z0-9_-]/g, (c) => "\\" + c) };
-  w.fixtureAPI = api;
+  w.AbortController = AbortController;
+  w.AbortSignal = AbortSignal;
+  w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  w.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new w.Event("close"));
+  };
+  const timers = new Map();
+  let timerID = 0;
+  w.setTimeout = (callback, delay, ...args) => {
+    timers.set(++timerID, { delay, run: () => callback(...args) });
+    return timerID;
+  };
+  w.clearTimeout = (id) => timers.delete(id);
+  async function advance(delay) {
+    const pending = [...timers].filter(([, timer]) => timer.delay === delay);
+    for (const [id, timer] of pending) {
+      if (timers.delete(id)) timer.run();
+    }
+    await tick();
+    return pending.length;
+  }
+  w.localStorage.setItem("auth_token", "synthetic-session");
+  w.fetch = async (url, init) => {
+    const body = init.body && JSON.parse(init.body);
+    fixture.requests.push({ url, method: init.method, body, authorization: init.headers.Authorization });
+    try {
+      const data = await fixture.api(url, { ...init, body });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data }) };
+    } catch (error) {
+      return { ok: false, status: error.status || 500, text: async () => JSON.stringify({ error: error.message }) };
+    }
+  };
   w.localStorage.setItem("sub2api-codex-eval.prefs", JSON.stringify({ model: "saved/literal" }));
   for (const [key, value] of Object.entries(preferences)) w.localStorage.setItem(key, value);
   w.eval([read("vendor/markdown-it.min.js"), read("vendor/markdown-it-cjk-friendly.min.js"),
     read("vendor/texmath.js"), read("vendor/temml.min.js"), read("storage.js"), read("credentials.js"), read("components.js"), read("catalog.js"),
-    read("candy.js"), read("fingerprint.js").replace("/*FINGERPRINT_REQUESTS*/3", "3"),
-    read("pelican.js").replace("/*PELICAN_VARIANTS*/[]", JSON.stringify(variants)), read("siwc.js"), read("inspection.js"), initializePage
-      ? read("app.js").replace("// Events and initialization.", "api = window.fixtureAPI;\n// Events and initialization.")
-      : read("app.js").split("// Events and initialization.")[0], initializePage ? "" : `
-    initializeLayout(); initializeModelPickers(); initializeCandy(); initializeFingerprint(); initializePelican(); initializeSIWC(); initializeInspection();`, `
-    window.test = {fillModels,fillInspectionSettings,loadInspectionSettings,saveInspectionSettings,markInspectionEdit,
-      inspectionRemovedModels,setInspectionRemovedModels,
-      updateModelPicker,renderInspectionState,validateInspectionFields,loadInspectionState,
-      refreshCatalog,resetCatalogCache,stateCredentials,visibleCredentials,targetsFor,fillCredentialTypes,fillPlanFilter,renderCandyRow,renderList,render,
-      batchCredentials,runCandy,runFingerprint,runPelican,runSIWC,fpOutcome,showFingerprintDetail,showPelicanDetail,showSIWCDetail,pelicanHistory,renderPelicanRow,renderSIWCRow,renderSIWC,siwcVerdict,initializeCopyButtons,candyTip,showLogin,load,
-      setAccountInspection, selectCandy(id){candySelected.add(id);render()}, setUpdate(fn){update=fn},
-      setCredentials(data){credentials=stateCredentials(data)},
-      setAPI(fn){api=fn}, setModels(ids){catalogCache.models={ids}}, setGroup(id){selectedGroup=id},
-      saved(){return inspectionSettingsLoaded}, dirty(){return inspectionDirtyFields.size}};
-  `].join("\n"));
-  return { dom, w, h: w.test, $: (id) => w.document.getElementById(id), close: () => w.close() };
+    read("candy.js"), read("fingerprint.js"),
+    read("pelican.js").replace("/*PELICAN_VARIANTS*/[]", JSON.stringify(variants)),
+    read("siwc.js"), read("inspection.js"), read("app.js")].join("\n"));
+  const $ = (id) => w.document.getElementById(id);
+  const row = (prefix, id) => $(prefix + "rows").querySelector('[data-row="' + id + '"]');
+  const ids = (prefix) => [...$(prefix + "rows").querySelectorAll("[data-row]")].map((r) => Number(r.dataset.row)).sort((a, b) => a - b);
+  const field = (name) => $("inspection-settings").elements.namedItem(name);
+  function edit(element, value, event = "input") {
+    if (element.type === "checkbox") element.checked = value;
+    else element.value = value;
+    element.dispatchEvent(new w.Event(event, { bubbles: true }));
+  }
+  async function click(id) {
+    $(id).click();
+    await tick();
+  }
+  async function detail(type, account, id) {
+    const list = $(type + "-rows");
+    const item = row(type + "-", account);
+    if (!item.closest(".row").classList.contains("open")) item.click();
+    list.querySelector('[data-' + type + '-detail="' + id + '"]').click();
+    await tick();
+    assert.equal($(type + "-detail").open, true);
+    return $(type + "-detail-body");
+  }
+  return { w, $, field, edit, row, ids, click, advance, detail, close: () => w.close() };
 }
 function choose(ctx, id, value) {
   const select = ctx.$(id + "-select");
@@ -67,9 +108,18 @@ function groupFixture() {
   const calls = [];
   const data = emptyState();
   data.active.push({ id: "busy-candy", type: "candy", target: { account_id: 77, group_id: 202 }, progress: { done: 0, total: 1 } });
-  return { accounts, calls, data, async api(url) {
+  const fixture = { accounts, calls, data, requests: [], writes: [], starts: [], settings: settings(), inspection: idle,
+    groups: [{ id: 101, name: "A" }, { id: 202, name: "B" }], models: ["provider/raw", "gpt-6.1-sol", "gpt-5.4", "catalog/extra"],
+    async api(url, { method, body }) {
     calls.push(url);
-    if (url.includes("/groups/all")) return [{ id: 101, name: "A" }, { id: 202, name: "B" }];
+    if (url.includes("/settings/")) {
+      if (method === "PUT") {
+        fixture.writes.push(body);
+        fixture.settings = { ...body, ntfy_password: "", ntfy_password_configured: true, bark_url: "" };
+      }
+      return fixture.settings;
+    }
+    if (url.includes("/groups/all")) return fixture.groups;
     if (url.includes("/accounts?")) {
       const query = new URL(url, "http://fixture").searchParams;
       assert.equal(query.has("group_id"), false);
@@ -78,1156 +128,691 @@ function groupFixture() {
       const page = Number(query.get("page"));
       return { pages: Math.max(1, selected.length), items: JSON.parse(JSON.stringify(selected.slice(page - 1, page))) };
     }
-    if (url.endsWith("/inspection/state")) return { ...idle, phase: "completed", results: [{ account_id: 33,
-      account_name: "stale response name", priority: 10, target_priority: 99, tests: 3, outcome: "updated",
-      run_ids: ["inspection-run"], error: "evaluation error", notification_error: "notification error" }] };
+    if (url.endsWith("/inspection/state")) return fixture.inspection;
     if (url.endsWith("/state")) return data;
-    return [{ id: "provider/raw" }];
+    if (url.endsWith("/models")) return fixture.models.map((id) => ({ id }));
+    if (url.includes("/records/")) {
+      const [scope, account, id] = url.split("/").slice(-3);
+      return { [scope]: data[scope][account].find((record) => record.id === id) };
+    }
+    if (url.endsWith("/start")) {
+      fixture.starts.push(body);
+      return { started: [], busy: [], unavailable: [] };
+    }
+    throw new Error(url);
   } };
+  return fixture;
+}
+
+async function page(fixture, check, preferences) {
+  const ctx = harness(fixture, preferences);
+  try {
+    await tick();
+    await check(ctx);
+  } finally {
+    ctx.close();
+  }
+}
+
+const prefixes = ["", "fp-", "pl-"];
+const targetIDs = (body) => body.targets.map((target) => target.account_id).sort((a, b) => a - b);
+const tagIDs = ($) => [...$("inspection-model-tags").querySelectorAll("[data-remove-model]")].map((el) => el.dataset.removeModel);
+const running = { ...idle, running: true, phase: "testing", started_at: "2026-10-17T12:00:00Z", done: 1, total: 2 };
+
+async function checkEntry() {
+  const f = groupFixture(), initial = deferred(), catalog = deferred();
+  const serve = f.api;
+  let reads = 0;
+  f.api = (url, options) => {
+    if (url.includes("/settings/") && ++reads === 1) return initial.promise;
+    if (url.includes("/groups/all")) return catalog.promise;
+    return serve(url, options);
+  };
+  f.settings.group_id = 202;
+  await page(f, async ({ $, ids, click }) => {
+    assert.equal($("settings-panel").hidden, false);
+    assert.equal(f.requests.length, 1);
+    initial.resolve(f.settings);
+    await tick();
+    assert.ok(f.requests.some((r) => r.url.endsWith("/groups/all")));
+    catalog.resolve(f.groups);
+    await tick();
+    for (const [prefix, tab] of [["", "candy"], ["fp-", "fingerprint"], ["pl-", "pelican"], ["siwc-", "siwc"]]) {
+      await click("tab-" + tab);
+      assert.equal($(tab + "-panel").hidden, false);
+      assert.deepEqual([...$(prefix + "group").options].map((o) => o.textContent), ["A", "B"]);
+      assert.equal($(prefix + "group").value, "202");
+      assert.deepEqual(ids(prefix), prefix === "siwc-" ? [33] : [22, 33, 55, 66, 77]);
+    }
+    assert.equal(reads, 1);
+    await click("tab-settings");
+    assert.equal(reads, 2);
+    assert.ok(f.requests.every((r) => r.authorization === "Bearer synthetic-session"));
+  }, { "sub2api-codex-eval.prefs.tab": JSON.stringify("settings") });
+}
+
+async function checkPreferences() {
+  const f = groupFixture();
+  f.data.pelican["11"] = [
+    { id: "original", variant: "original", status: "completed", time: "2026-10-20T12:00:00Z", model: "fixture", html: "<html>fixture</html>" },
+    { id: "failed", variant: "all-in-one", status: "failed", error: "fixture failure", time: "2026-10-20T13:00:00Z", model: "fixture" },
+    { id: "cancelled", variant: "original", status: "cancelled", error: "cancelled", time: "2026-10-20T14:00:00Z", model: "fixture" },
+  ];
+  await page(f, async (ctx) => {
+    const { $, edit, w, click } = ctx;
+    assert.equal($("pl-variant").value, "original");
+    assert.equal($("pl-prompt").textContent, variants[0].prompt);
+    edit($("pl-variant"), "all-in-one");
+    assert.equal($("pl-prompt").textContent, variants[1].prompt);
+    assert.deepEqual(JSON.parse(w.localStorage.getItem("sub2api-codex-eval.prefs.pelican")), { model: "saved/pelican", effort: "high", variant: "all-in-one" });
+    let copied;
+    w.navigator.clipboard = { writeText: async (text) => { copied = text; } };
+    $("pl-prompt").parentElement.parentElement.querySelector(".copy-btn").click();
+    await tick();
+    assert.equal(copied, variants[1].prompt);
+    assert.equal($("model-select").value, "saved/literal");
+    const values = [["runs", "7"], ["fp-concurrency", "3"], ["effort", "high"], ["pl-effort", "max"]];
+    for (const id of ["model", "fp-model", "pl-model", "siwc-model"]) {
+      choose(ctx, id, "provider/raw");
+      assert.equal($(id).value, "provider/raw");
+      const select = $(id + "-select");
+      select.selectedIndex = select.options.length - 1;
+      select.dispatchEvent(new w.Event("change", { bubbles: true }));
+      assert.equal($(id).hidden, false);
+      values.push([id, "typed/" + id]);
+    }
+    for (const [id, value] of values) edit($(id), value);
+    f.models = [];
+    await click("refresh");
+    for (const [id, value] of values) assert.equal($(id).value, value, id);
+    await page(f, async (reload) => {
+      for (const [id, value] of values) assert.equal(reload.$(id).value, value, id);
+      assert.equal(reload.$("pl-variant").value, "all-in-one");
+      assert.equal(reload.$("pl-prompt").textContent, variants[1].prompt);
+      const body = await reload.detail("pl", 11, "original");
+      assert.ok(body.textContent.includes(variants[0].label));
+      assert.equal(body.querySelector("iframe").getAttribute("sandbox"), "allow-scripts");
+      assert.equal(body.querySelector("iframe").srcdoc, f.data.pelican["11"][0].html);
+      const cards = reload.$("pl-rows").querySelectorAll(".history-card");
+      for (const [i, record] of [...f.data.pelican["11"]].reverse().entries()) {
+        assert.ok(cards[i].textContent.includes(variants.find((v) => v.id === record.variant).label));
+        if (record.error) assert.equal(cards[i].querySelector(".detail-warning").textContent, record.error);
+      }
+      await reload.click("pl-detail-close");
+      assert.equal(body.innerHTML, "");
+    }, Object.fromEntries(Object.entries(w.localStorage)));
+    $("model").value = "";
+    await click("refresh");
+    assert.equal($("model").value, "");
+  }, { "sub2api-codex-eval.prefs.pelican": JSON.stringify({ model: "saved/pelican", effort: "high", variant: "obsolete" }) });
+}
+
+async function checkFingerprint() {
+  const f = groupFixture();
+  const partial = { id: "partial", model: "openai/gpt-6.1-sol", model_match: true, status: "partial",
+    time: "2026-10-19T12:00:00Z", duration_ms: 10, concurrency: 3,
+    attribution: { decision: "partial", prediction_name: "GPT-6 Astra", family_prediction_name: "GPT", used_outputs: 2,
+      results: [{ display_name: "GPT-6 Astra", score: 1.2, probability: null }] },
+    samples: [{ prompt: "sample-1", expected_count: 300, parsed_numbers: 200, attempts: 2, accepted: true, text: "fixture output" }] };
+  const scored = { ...partial, id: "scored", status: "completed", attribution: { ...partial.attribution, decision: "", probability: 0.875,
+    used_outputs: 3, results: [{ display_name: "GPT-6 Astra", probability: 0.875 }] } };
+  f.data.fingerprint["11"] = [partial, { ...scored, id: "mismatch", model_match: false },
+    { ...scored, id: "unknown", model_match: null, attribution: { ...scored.attribution, probability: null, results: partial.attribution.results } },
+    { ...partial, id: "cancelled", status: "cancelled" },
+    { ...partial, id: "not-model", attribution: { decision: "not_model", results: null } }, scored];
+  await page(f, async ({ $, row, detail }) => {
+    assert.equal($("candy-panel").hidden, false);
+    assert.equal(row("fp-", 11).querySelector(".outcome.ok .fingerprint-probability").textContent, "87.5%");
+    const headings = new Set();
+    for (const [id, tone, width, count] of [["partial", "ok", "0%", "2 / 3"], ["scored", "ok", "87.5%", "3 / 3"],
+      ["unknown", "neutral", "0%", "3 / 3"], ["mismatch", "warn", "87.5%", "3 / 3"]]) {
+      const body = await detail("fp", 11, id);
+      const summary = body.querySelector(".fingerprint-summary." + tone);
+      assert.equal(summary.children.length, 3);
+      assert.ok(summary.textContent.includes(count));
+      assert.equal(body.querySelectorAll(".fingerprint-rank").length, 1);
+      assert.equal(body.querySelector(".fingerprint-bar > span").style.width, width);
+      assert.equal(body.querySelectorAll("details.fingerprint-sample").length, 1);
+      assert.ok(body.querySelector("details.fingerprint-sample .verdict.ok"));
+      assert.ok(body.querySelector("details.fingerprint-sample .meta").textContent.includes("200 / 300"));
+      headings.add(body.querySelector(".fingerprint-heading .meta").textContent);
+      if (width === "87.5%") assert.equal(summary.querySelector("small").textContent, width);
+    }
+    assert.equal(headings.size, 3);
+    for (const [id, tone] of [["cancelled", "neutral"], ["not-model", "warn"]]) {
+      const body = await detail("fp", 11, id);
+      assert.ok(body.querySelector(".outcome." + tone));
+      assert.equal(body.querySelectorAll(".fingerprint-rank").length, 0);
+      assert.equal(body.querySelectorAll("details.fingerprint-sample").length, 1);
+      if (tone === "warn") assert.ok(body.querySelector(".detail-note").textContent);
+    }
+  }, { "sub2api-codex-eval.prefs.tab": JSON.stringify("modeltrace") });
+}
+
+async function checkSettings() {
+  const f = groupFixture(), save = deferred(), oldRead = deferred();
+  const serve = f.api;
+  let holdRead = false, active = 0, peak = 0;
+  Object.assign(f.settings, { account_type: "oauth", account_plan: "Pro ALL", enabled_only: true, degraded_remove_models: ["saved/absent"] });
+  f.api = async (url, options) => {
+    if (url.includes("/settings/")) {
+      if (options.method === "GET" && holdRead) return oldRead.promise;
+      if (options.method === "PUT") {
+        peak = Math.max(peak, ++active);
+        const response = await serve(url, options);
+        if (f.writes.length === 1) await save.promise;
+        active--;
+        return response;
+      }
+    }
+    return serve(url, options);
+  };
+  await page(f, async ({ $, field, w, edit, advance, click, ids }) => {
+    assert.deepEqual(ids(""), [33]);
+    assert.equal($("credential-plan").value, "Pro ALL");
+    const secret = field("ntfy_password"), topic = field("ntfy_topic");
+    assert.ok(secret.placeholder);
+    assert.equal(secret.value, "");
+    assert.equal(field("bark_url").placeholder, "");
+    for (const value of ["a", "ab", "abc"]) edit(topic, value);
+    edit(secret, "fixture-secret");
+    assert.equal(await advance(400), 1);
+    assert.equal(f.writes.length, 1);
+    const first = f.writes[0];
+    assert.deepEqual([first.group_id, first.account_type, first.account_plan, first.enabled_only], [101, "oauth", "Pro ALL", true]);
+    assert.equal(first.ntfy_topic, "abc");
+    assert.equal(first.ntfy_password, "fixture-secret");
+    assert.deepEqual(first.degraded_remove_models, ["saved/absent"]);
+    assert.equal($("inspection-settings").getAttribute("aria-busy"), "true");
+    edit(secret, "newer-secret");
+    edit(field("min_wait_minutes"), "22");
+    edit(field("control_models"), true);
+    $("inspection-model-tags").querySelector("button").click();
+    edit($("inspection-model-custom"), "newer/absent");
+    await click("inspection-model-add");
+    await advance(400);
+    assert.equal(f.writes.length, 1);
+    save.resolve();
+    await tick();
+    assert.equal(peak, 1);
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.writes[1].ntfy_password, "newer-secret");
+    assert.equal(secret.type, "password");
+    assert.equal(secret.value, "newer-secret");
+    assert.equal(field("min_wait_minutes").value, "22");
+    assert.deepEqual(tagIDs($), ["newer/absent"]);
+    assert.deepEqual(f.writes[1].degraded_remove_models, ["newer/absent"]);
+    secret.dispatchEvent(new w.Event("change", { bubbles: true }));
+    await advance(400);
+    assert.equal(f.writes.length, 2);
+    holdRead = true;
+    await click("tab-settings");
+    edit(field("model"), "newly/saved");
+    await advance(400);
+    assert.equal(f.writes[2].ntfy_password, "");
+    oldRead.resolve(settings());
+    await tick();
+    assert.equal(field("model").value, "newly/saved");
+    holdRead = false;
+    f.settings.ntfy_topic = "remote-value";
+    f.settings.max_wait_minutes = 33;
+    edit(field("model"), "newer/unsaved");
+    await click("tab-settings");
+    assert.equal(field("model").value, "newer/unsaved");
+    assert.equal(secret.value, "newer-secret");
+    assert.equal(topic.value, "remote-value");
+    assert.equal(field("max_wait_minutes").value, "33");
+    assert.ok(!JSON.stringify(w.localStorage).includes("newer-secret"));
+    await page(f, async (reload) => {
+      assert.equal(reload.field("ntfy_password").value, "");
+      assert.ok(reload.field("ntfy_password").placeholder);
+    }, Object.fromEntries(Object.entries(w.localStorage)));
+  });
+}
+
+async function checkSettingsFailure() {
+  const f = groupFixture(), serve = f.api, initial = deferred();
+  let failing = true, attempts = 0;
+  f.api = (url, options) => {
+    if (url.includes("/settings/")) {
+      if (options.method === "GET") return initial.promise;
+      attempts++;
+      if (failing) throw new Error("fixture-write");
+    }
+    return serve(url, options);
+  };
+  await page(f, async ({ $, w, field, edit, advance, ids }) => {
+    edit(field("model"), "edited/before-load");
+    initial.resolve({ ...settings(), group_id: 999, account_type: "oauth", account_plan: "Free", ntfy_password_configured: false });
+    await tick();
+    assert.equal(field("ntfy_password").placeholder, "");
+    assert.equal(field("model").value, "edited/before-load");
+    assert.equal($("group").value, "999");
+    assert.equal($("credential-plan").value, "Free");
+    assert.deepEqual(ids(""), []);
+    edit(field("ntfy_topic"), "retain-after-failure");
+    await advance(400);
+    assert.equal($("inspection-save-status").textContent, "fixture-write");
+    assert.equal(field("ntfy_topic").value, "retain-after-failure");
+    failing = false;
+    $("inspection-settings").dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+    assert.equal(attempts, 2);
+    assert.equal(f.writes[0].ntfy_topic, "retain-after-failure");
+    assert.equal(f.writes[0].model, "edited/before-load");
+    assert.equal($("inspection-save-status").hidden, true);
+  });
+}
+
+async function checkInspectionPoll() {
+  const f = groupFixture(), serve = f.api;
+  const stateURL = "/api/v1/admin/codex-eval/inspection/state";
+  const failure = "fixture-inspection-503";
+  const reads = () => f.requests.filter((r) => r.url === stateURL && r.method === "GET").length;
+  f.inspection = running;
+  f.api = (url, options) => {
+    if (url !== stateURL) return serve(url, options);
+    f.api = serve;
+    throw Object.assign(new Error(failure), { status: 503 });
+  };
+  await page(f, async ({ $, advance }) => {
+    assert.equal(reads(), 1);
+    for (const panel of ["candy-panel", "settings-panel"]) {
+      assert.equal($(panel).textContent.includes(failure), false);
+    }
+    assert.equal($("inspection-status").hidden, true);
+    await advance(20000);
+    assert.equal(reads(), 2);
+    assert.equal($("candy-panel").hidden, false);
+    assert.equal($("inspection-status").hidden, false);
+    assert.ok($("inspection-progress").textContent.includes("1/2"));
+  });
+}
+
+async function checkControls() {
+  const f = groupFixture(), serve = f.api, actions = [];
+  let conflict = true;
+  f.api = (url, options) => {
+    if (url.includes("/inspection/") && options.method === "POST") {
+      if (conflict) throw new Error("fixture-conflict");
+      actions.push(url.split("/").at(-1));
+      f.inspection = url.endsWith("/start") ? running : { ...idle, phase: "cancelled" };
+      return f.inspection;
+    }
+    return serve(url, options);
+  };
+  await page(f, async ({ $, w, edit, click, field, advance }) => {
+    const auto = $("inspection-auto-fields"), priority = $("inspection-priority-fields");
+    const models = $("inspection-model-fields"), notify = $("inspection-notification-fields");
+    for (const input of [$("inspection-enabled"), field("adjust_priority"), field("control_models"), field("notify_enabled")]) {
+      assert.ok(input.getAttribute("aria-label"));
+      assert.equal(input.closest("label").textContent.trim(), "");
+    }
+    assert.ok(auto.hidden && priority.hidden && models.hidden && !notify.hidden);
+    const grid = auto.querySelector(".settings-grid");
+    assert.equal(grid.children.length, 6);
+    for (const [index, name] of [[0, "model"], [1, "effort"], [1, "test_type"], [4, "include_patterns"], [5, "exclude_patterns"]]) {
+      assert.ok(grid.children[index].contains(field(name)));
+    }
+    assert.equal(models.closest("section").previousElementSibling, priority.closest("section"));
+    edit(field("degraded_priority"), "5");
+    await advance(400);
+    assert.ok(field("degraded_priority").validity.customError);
+    assert.equal($("inspection-save-status").textContent, field("degraded_priority").validationMessage);
+    assert.equal(f.writes.length, 0);
+    field("adjust_priority").click();
+    assert.equal(priority.hidden, false);
+    edit(field("normal_priority"), "0");
+    assert.equal(field("normal_priority").checkValidity(), false);
+    edit(field("normal_priority"), "1");
+    edit(field("degraded_priority"), "99");
+    assert.equal(field("normal_priority").checkValidity(), true);
+    field("adjust_priority").click();
+    edit(field("ntfy_topic"), "retained-topic");
+    field("notify_enabled").click();
+    assert.ok(notify.hidden);
+    assert.deepEqual(tagIDs($), settings().degraded_remove_models);
+    field("control_models").click();
+    assert.ok(!models.hidden && auto.hidden);
+    await click("inspection-model-trigger");
+    assert.equal($("inspection-model-trigger").getAttribute("aria-expanded"), "true");
+    assert.ok(models.querySelector('[data-inspection-model="gpt-6-astra"]'));
+    edit($("inspection-model-search"), "catalog/extra");
+    assert.equal($("inspection-model-options").children.length, 1);
+    $("inspection-model-options").firstElementChild.click();
+    assert.ok(tagIDs($).includes("catalog/extra"));
+    models.querySelector('[data-remove-model="catalog/extra"]').click();
+    assert.ok(!tagIDs($).includes("catalog/extra"));
+    $("inspection-model-search").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.ok($("inspection-model-dropdown").hidden);
+    assert.equal(w.document.activeElement, $("inspection-model-trigger"));
+    await click("inspection-model-trigger");
+    await click("inspection-save-status");
+    assert.ok($("inspection-model-dropdown").hidden);
+    f.models = [];
+    await click("refresh");
+    edit($("inspection-model-custom"), "custom/absent");
+    await click("inspection-model-add");
+    assert.equal($("inspection-model-custom").value, "");
+    field("control_models").click();
+    $("inspection-enabled").click();
+    assert.ok(!auto.hidden && models.hidden);
+    edit(field("model"), "custom/collapsed-model");
+    edit(field("min_wait_minutes"), "22");
+    edit(field("max_wait_minutes"), "31");
+    edit(field("max_tests_per_account"), "2");
+    $("inspection-enabled").click();
+    await advance(400);
+    const saved = f.writes.at(-1);
+    assert.deepEqual([saved.enabled, saved.model, saved.min_wait_minutes, saved.max_wait_minutes, saved.max_tests_per_account],
+      [false, "custom/collapsed-model", 22, 31, 2]);
+    assert.deepEqual([saved.control_models, saved.notify_enabled, saved.ntfy_topic], [false, false, "retained-topic"]);
+    assert.deepEqual(saved.degraded_remove_models, [...settings().degraded_remove_models, "custom/absent"]);
+    assert.ok(auto.hidden && $("inspection-status").hidden);
+    assert.equal($("inspection-start").disabled, false);
+    await click("inspection-start");
+    assert.ok($("inspection-save-status").classList.contains("error"));
+    assert.equal($("inspection-save-status").textContent, "fixture-conflict");
+    conflict = false;
+    await click("inspection-start");
+    assert.equal($("inspection-stop").disabled, false);
+    const phase = $("inspection-phase").textContent;
+    assert.ok(phase);
+    assert.ok($("inspection-progress").textContent.includes("1/2"));
+    await click("inspection-stop");
+    assert.ok($("inspection-phase").textContent);
+    assert.notEqual($("inspection-phase").textContent, phase);
+    assert.deepEqual(actions, ["start", "stop"]);
+    f.inspection = { ...idle, phase: "failed", error: "fixture-failure" };
+    await click("tab-settings");
+    assert.equal($("inspection-status").hidden, true);
+    assert.equal($("inspection-progress").textContent, "");
+    assert.equal($("inspection-phase").textContent, "");
+    f.inspection = { ...idle, next_run_at: "2026-10-17T12:00:00Z" };
+    await click("tab-settings");
+    assert.ok(!$("inspection-status").hidden && $("inspection-next").textContent);
+    for (const [value, id] of [["fingerprint", "fp-credentials"], ["candy", "candy-credentials"]]) {
+      edit(field("test_type"), value, "change");
+      assert.equal($("inspection-status").parentElement, $(id).querySelector(".credential-head"));
+    }
+    $("inspection-enabled").click();
+    assert.equal(field("min_wait_minutes").value, "22");
+    assert.equal(field("model").value, "custom/collapsed-model");
+  });
+}
+
+async function checkInventory() {
+  const f = groupFixture(), serve = f.api, late = deferred();
+  let error = "", hold = false;
+  const shared = f.accounts.find((a) => a.id === 33);
+  shared.extra = { codex_eval_inspection_verdict: "degraded" };
+  const notification = "fixture-notification-33";
+  f.settings.enabled = true;
+  f.inspection = { ...idle, enabled: true, phase: "completed", done: 1, total: 1,
+    finished_at: "2026-10-17T12:04:00Z", next_run_at: "2026-10-17T12:24:00Z",
+    results: [{ account_id: 33, account_name: "before-rename", priority: 42, target_priority: 80,
+      tests: 1, outcome: "updated", run_ids: ["inspection-run"], notification_error: notification }] };
+  f.data.candy["33"] = [{ run_id: "inspection-run:1", time: "2026-10-17T12:00:00Z", model: "saved/literal",
+    effort: "low", ok: true, answer: "**shared Candy answer**", duration_ms: 20, input_tokens: 10, output_tokens: 4 }];
+  f.api = async (url, options) => {
+    if (error && url.includes(error)) throw Object.assign(new Error("fixture-offline"), { status: error === "/codex-eval/state" ? 503 : 500 });
+    if (hold && url.includes("group=101")) await late.promise;
+    return serve(url, options);
+  };
+  await page(f, async ({ $, w, row, click, ids, edit, advance }) => {
+    assert.ok(f.calls.some((url) => url.endsWith("/inspection/state")));
+    assert.ok(!$("inspection-status").hidden && $("inspection-next").textContent);
+    for (const panel of ["candy-panel", "settings-panel"]) {
+      assert.equal($(panel).textContent.includes(notification), false);
+    }
+    for (const prefix of prefixes) {
+      assert.deepEqual(ids(prefix), [11, 33]);
+      const tags = row(prefix, 33).querySelectorAll(".tags > .tag");
+      assert.equal(tags.length, 4);
+      assert.equal(tags[2].textContent, "P10");
+      assert.ok(tags[2].nextElementSibling);
+    }
+    const models = () => f.calls.filter((url) => url.endsWith("/models")).length;
+    const before = models();
+    await advance(20000);
+    assert.equal(models(), before);
+    const account = row("", 33);
+    assert.equal(account.querySelector(".name").textContent, "shared");
+    const mark = account.querySelector("[data-auth]");
+    mark.dispatchEvent(new w.MouseEvent("mouseover", { bubbles: true }));
+    assert.equal($("tip").querySelector("strong").textContent, "shared Candy answer");
+    mark.dispatchEvent(new w.MouseEvent("mouseout", { bubbles: true }));
+    account.click();
+    const history = account.closest(".row");
+    assert.equal(history.querySelector(".answer-content strong").textContent, "shared Candy answer");
+    history.querySelector("[data-answer]").click();
+    assert.equal(history.querySelector("[data-answer]").getAttribute("aria-expanded"), "true");
+    edit($("pl-variant"), "all-in-one");
+    for (const prefix of prefixes) await click(prefix + "run-batch");
+    assert.deepEqual(f.starts.map(targetIDs), [[11, 33], [11, 33], [11, 33]]);
+    assert.deepEqual(f.starts.map((b) => b.type), ["candy", "fingerprint", "pelican"]);
+    row("pl-", 11).querySelector("[data-pl-run]").click();
+    await tick();
+    edit($("pl-variant"), "original");
+    assert.deepEqual(targetIDs(f.starts[3]), [11]);
+    assert.ok(f.starts.slice(2).every((b) => b.variant === "all-in-one"));
+    assert.ok(f.starts.every((b) => b.targets.every((a) => a.group_id === 101)));
+    f.accounts.find((a) => a.id === 11).group_ids = [202];
+    error = "/accounts?";
+    await advance(20000);
+    assert.equal($("catalog-error").hidden, false);
+    for (const prefix of prefixes) {
+      assert.ok($(prefix + "run-batch").disabled);
+      assert.ok(row(prefix, 33).querySelector("button.btn").disabled);
+      await click(prefix + "run-batch");
+    }
+    assert.equal(f.starts.length, 4);
+    error = "/codex-eval/state";
+    Object.assign(shared, { name: "updated", priority: 99, extra: { codex_eval_inspection_verdict: "normal" } });
+    await advance(20000);
+    assert.ok($("catalog-error").hidden && !$("load-error").hidden);
+    for (const prefix of prefixes) {
+      assert.deepEqual(ids(prefix), [33]);
+      assert.equal(row(prefix, 33).querySelector(".name").textContent, "updated");
+      const tags = row(prefix, 33).querySelectorAll(".tags > .tag");
+      assert.equal(tags.length, 3);
+      assert.equal(tags[2].textContent, "P99");
+      assert.equal(tags[2].nextElementSibling, null);
+      await click(prefix + "run-batch");
+      assert.deepEqual(f.starts.at(-1).targets, [{ group_id: 101, account_id: 33 }]);
+    }
+    assert.equal(f.starts.length, 7);
+    assert.equal($("load-error").hidden, false);
+    assert.equal($("rows").querySelector(".answer-content strong").textContent, "shared Candy answer");
+    error = "/models";
+    await click("refresh");
+    assert.ok(!$("catalog-error").hidden && $("load-error").hidden);
+    row("", 33).querySelector("[data-candy-run]").click();
+    await tick();
+    assert.equal(f.starts.length, 8);
+    error = "";
+    hold = true;
+    $("refresh").click();
+    await tick();
+    edit($("group"), "202", "change");
+    await tick();
+    late.resolve();
+    await tick();
+    for (const prefix of prefixes) {
+      assert.equal($(prefix + "group").value, "202");
+      assert.deepEqual(ids(prefix), [11, 22, 33, 55, 66, 77]);
+      await click(prefix + "run-batch");
+      assert.deepEqual(targetIDs(f.starts.at(-1)), [11, 22, 33]);
+      assert.ok(f.starts.at(-1).targets.every((target) => target.group_id === 202));
+    }
+  });
+}
+
+async function checkParticipation() {
+  const f = groupFixture(), serve = f.api, saving = deferred(), refresh = deferred();
+  const shared = f.accounts.find((a) => a.id === 33);
+  let delay = false, reject = false;
+  f.data.candy["33"] = [{ time: "2026-10-17T12:00:00Z", model: "saved/literal", error: "original test error" }];
+  f.api = async (url, options) => {
+    if (url.endsWith("/accounts/33/codex-eval-inspection")) {
+      if (reject) throw new Error("fixture-save");
+      await saving.promise;
+      shared.extra = { codex_eval_inspection_enabled: options.body.enabled };
+      return { account_id: 33, enabled: options.body.enabled };
+    }
+    if (delay && url.includes("/accounts?")) await refresh.promise;
+    return serve(url, options);
+  };
+  await page(f, async ({ $, row, click, advance }) => {
+    const cols = $("candy-credentials").querySelectorAll(".list-head > div");
+    assert.equal(cols.length, 7);
+    assert.notEqual(cols[5].textContent, cols[4].textContent);
+    assert.equal($("fp-credentials").querySelectorAll(".list-head > div").length, 6);
+    const item = row("", 33);
+    const control = () => item.querySelector("[data-inspection-enable]");
+    const labels = [control(), item.querySelector("[data-enable]")].map((e) => e.getAttribute("aria-label"));
+    assert.ok(labels.every(Boolean) && labels[0] !== labels[1]);
+    item.querySelector("[data-candy-select]").click();
+    item.click();
+    assert.equal(item.closest(".row").querySelector(".answer-content").textContent, "original test error");
+    delay = true;
+    await advance(20000);
+    assert.equal(row("", 33), item);
+    assert.ok(item.querySelector("[data-candy-select]").checked);
+    assert.ok(item.closest(".row").classList.contains("open"));
+    delay = false;
+    refresh.resolve();
+    await tick();
+    assert.equal(row("", 33), item);
+    control().click();
+    await click("refresh");
+    assert.ok(!control().checked && control().disabled);
+    assert.ok(item.querySelector("[data-enable]").checked);
+    assert.ok(row("", 11).querySelector("[data-inspection-enable]").checked);
+    assert.equal($("inspection-enabled").checked, false);
+    saving.resolve();
+    await tick();
+    assert.deepEqual(f.requests.filter((r) => r.method === "PUT").map((r) => r.body), [{ enabled: false }]);
+    assert.ok(!control().checked && !control().disabled);
+    reject = true;
+    control().click();
+    await tick();
+    assert.ok(!control().checked && !control().disabled);
+    assert.ok(item.querySelector(".inspection-cell [role=alert]").textContent.includes("fixture-save"));
+    assert.equal($("inspection-save-status").textContent, "");
+    f.inspection = running;
+    await click("tab-settings");
+    shared.priority = 99;
+    shared.extra = { codex_eval_inspection_verdict: "degraded" };
+    f.inspection = { ...idle, phase: "completed", finished_at: "2026-10-17T12:04:00Z" };
+    await click("tab-settings");
+    assert.equal(item.querySelectorAll(".tags > .tag").length, 4);
+    const before = f.calls.filter((url) => url.includes("/accounts?")).length;
+    await click("tab-settings");
+    assert.equal(f.calls.filter((url) => url.includes("/accounts?")).length, before);
+    f.api = async () => { throw Object.assign(new Error("session"), { status: 401 }); };
+    await click("refresh");
+    assert.ok($("app").hidden && !$("login").hidden);
+    assert.equal($("rows").querySelectorAll("[data-row]").length, 0);
+    const total = f.requests.length;
+    await advance(20000);
+    assert.equal(f.requests.length, total);
+  });
+}
+
+async function checkProviders() {
+  const f = groupFixture();
+  f.groups.push({ id: 303, name: "Composite Mix", platform: "composite" }, { id: 404, name: "DeepSeek Pool", platform: "deepseek" });
+  const providers = ["anthropic", "gemini", "antigravity", "deepseek"];
+  f.accounts.push(fixtureAccount(88, "shadow", [101], { type: "oauth", parent_plan_type: "pro" }),
+    ...providers.map((platform, i) => fixtureAccount(91 + i, platform, [101], { platform })));
+  Object.assign(f.settings, { account_type: "oauth", account_plan: "Pro ALL", test_type: "fingerprint",
+    include_patterns: ["*team*", "*@company.com"], exclude_patterns: ["*staging*"] });
+  f.data.siwc = {
+    "33": [{ id: "siwc-33", model: "gpt-5.4", status: "available", time: "2026-10-17T12:00:00Z", duration_ms: 42, input_tokens: 5, output_tokens: 1 }],
+    "88": [{ id: "siwc-88", model: "gpt-5.4", status: "restricted", time: "2026-10-17T12:01:00Z", duration_ms: 30, http_status: 403,
+      code: "subscription_sharing_user_not_eligible", error: "fixture-restriction" }],
+  };
+  await page(f, async (ctx) => {
+    const { $, edit, field, ids, advance, detail, click } = ctx;
+    assert.deepEqual([...$("group").options].map((o) => o.value), ["101", "202", "303", "404"]);
+    assert.equal($("inspection-status").parentElement, $("fp-credentials").querySelector(".credential-head"));
+    assert.deepEqual(ids(""), [33, 88]);
+    edit($("credential-plan"), "Pro 200", "change");
+    assert.deepEqual(ids(""), [33, 88]);
+    edit($("credential-plan"), "all", "change");
+    assert.ok([...$("credential-type").options].some((o) => o.value === "deepseek:apikey"));
+    for (const [i, platform] of providers.entries()) {
+      edit($("credential-type"), platform + ":apikey", "change");
+      assert.deepEqual(ids(""), [91 + i]);
+    }
+    const include = field("include_patterns");
+    assert.equal(include.value, "*team*, *@company.com");
+    edit(include, "[unclosed");
+    await advance(400);
+    assert.ok(include.validity.customError && include.validationMessage !== "");
+    edit(include, "*prod*, *@example.com");
+    await advance(400);
+    assert.equal(f.writes[0].test_type, "fingerprint");
+    assert.deepEqual(f.writes[0].include_patterns, ["*prod*", "*@example.com"]);
+    assert.deepEqual(f.writes[0].exclude_patterns, ["*staging*"]);
+    await click("tab-siwc");
+    choose(ctx, "siwc-model", "gpt-5.4");
+    assert.deepEqual(ids("siwc-"), [33, 88]);
+    const ok = await detail("siwc", 33, "siwc-33");
+    assert.ok(ok.querySelector(".verdict.ok"));
+    assert.equal(ok.querySelector(".result-dialog-meta .mono").textContent, f.data.siwc["33"][0].model);
+    await click("siwc-detail-close");
+    const denied = await detail("siwc", 88, "siwc-88");
+    assert.ok(denied.querySelector(".verdict.bad"));
+    assert.ok(denied.querySelector(".result-dialog-meta").textContent.includes("403"));
+    assert.equal(denied.querySelector(".meta.mono").textContent, f.data.siwc["88"][0].code);
+    assert.equal(denied.querySelector(".detail-warning").textContent, f.data.siwc["88"][0].error);
+    await click("siwc-detail-close");
+    await click("siwc-run-batch");
+    assert.equal(f.starts[0].type, "siwc");
+    assert.equal(f.starts[0].model, "gpt-5.4");
+    assert.deepEqual(targetIDs(f.starts[0]), [33, 88]);
+  });
+}
+
+async function checkRateLimit() {
+  const f = groupFixture(), until = new Date(Date.now() + 3600000).toISOString();
+  f.accounts.find((a) => a.id === 33).rate_limit_reset_at = until;
+  const restrictions = [{}, { schedulable: false }, { temp_unschedulable_until: until }, { status: "error" },
+    { overload_until: until }, { rate_limit_reset_at: until, temp_unschedulable_until: until }, {}];
+  f.accounts.push(...restrictions.map((extra, i) => fixtureAccount(88 + i, "oauth-" + i, [101], { type: "oauth", ...extra })));
+  f.data.active.push({ id: "busy-siwc", type: "siwc", target: { account_id: 94, group_id: 101 }, progress: { done: 0, total: 1 } });
+  await page(f, async ({ $, row, click }) => {
+    const item = () => row("siwc-", 33);
+    const selected = () => item().querySelector("[data-siwc-select]");
+    assert.equal(item().querySelectorAll(".tags > .tag.warn").length, 1);
+    assert.equal(row("siwc-", 88).querySelectorAll(".tags > .tag.warn").length, 0);
+    assert.equal(item().querySelector('[data-siwc-run="33"]').disabled, false);
+    assert.equal(selected().disabled, false);
+    for (const id of [89, 90, 91, 92, 93]) assert.ok(row("siwc-", id).querySelector("[data-siwc-run]").disabled);
+    for (const [prefix, type] of [["", "candy"], ["fp-", "fp"], ["pl-", "pl"]]) {
+      assert.ok(row(prefix, 33).querySelector('[data-' + type + '-run="33"]').disabled);
+    }
+    item().querySelector("[data-siwc-run]").click();
+    await tick();
+    assert.deepEqual(targetIDs(f.starts[0]), [33]);
+    selected().click();
+    await click("refresh");
+    assert.ok(selected().checked);
+    await click("siwc-run-batch");
+    assert.deepEqual(targetIDs(f.starts[1]), [33]);
+    selected().click();
+    await click("siwc-select-all");
+    assert.ok(selected().checked);
+    await click("siwc-run-batch");
+    assert.deepEqual(targetIDs(f.starts[2]), [33, 88]);
+    assert.equal(f.accounts.find((a) => a.id === 33).rate_limit_reset_at, until);
+  });
 }
 
 (async () => {
-  const pendingSettings = deferred();
-  const startup = harness({ auth_token: "fixture", "sub2api-codex-eval.prefs.pelican": JSON.stringify({ model: "saved/pelican", effort: "high", variant: "obsolete" }) }, {
-    initializePage: true, api: async (url) => url.includes("/settings/") ? pendingSettings.promise : groupFixture().api(url),
-  });
-  try {
-    assert.equal(startup.$("pl-variant").value, "original");
-    assert.equal(startup.$("pl-prompt").textContent, variants[0].prompt);
-    startup.$("pl-variant").value = "all-in-one";
-    startup.$("pl-variant").dispatchEvent(new startup.w.Event("input", { bubbles: true }));
-    assert.deepEqual(JSON.parse(startup.w.localStorage.getItem("sub2api-codex-eval.prefs.pelican")), { model: "saved/pelican", effort: "high", variant: "all-in-one" });
-    assert.equal(startup.$("pl-prompt").textContent, variants[1].prompt);
-    let copied;
-    startup.w.navigator.clipboard = { writeText: async (text) => { copied = text; } };
-    startup.$("pl-prompt").parentElement.parentElement.querySelector(".copy-btn").click();
-    await tick();
-    assert.equal(copied, variants[1].prompt);
-    pendingSettings.resolve(settings());
-    await tick();
-    await tick();
-    assert.equal(startup.$("pl-model").value, "saved/pelican");
-    assert.equal(startup.$("pl-effort").value, "high");
-    assert.equal(startup.$("pl-variant").value, "all-in-one");
-    const reloaded = harness(Object.fromEntries(Object.entries(startup.w.localStorage)));
-    try {
-      assert.equal(reloaded.$("pl-variant").value, "all-in-one");
-      assert.equal(reloaded.$("pl-prompt").textContent, variants[1].prompt);
-      const records = [
-        { id: "original", variant: "original", status: "completed", time: "2026-10-20T12:00:00Z", model: "fixture", html: "<html>fixture</html>" },
-        { id: "failed", variant: "all-in-one", status: "failed", error: "fixture failure", time: "2026-10-20T13:00:00Z", model: "fixture" },
-        { id: "cancelled", variant: "original", status: "cancelled", error: "cancelled", time: "2026-10-20T14:00:00Z", model: "fixture" },
-      ];
-      reloaded.h.setAPI(async () => ({ pelican: records[0] }));
-      for (const record of records) {
-        const label = variants.find((v) => v.id === record.variant).label;
-        assert.ok(reloaded.h.pelicanHistory({ id: "11" }, record).includes(label));
-        assert.ok(reloaded.h.renderPelicanRow({ id: "11", pelicans: [record] }).includes(label));
-        reloaded.h.showPelicanDetail(record);
-        assert.ok(reloaded.$("pl-detail-body").textContent.includes(label));
-      }
-      reloaded.$("pl-detail").dispatchEvent(new reloaded.w.Event("close"));
-      assert.equal(reloaded.$("pl-detail-body").innerHTML, "");
-      await tick();
-    } finally { reloaded.close(); }
-  } finally { startup.close(); }
-  let detector = harness({ "sub2api-codex-eval.prefs.tab": JSON.stringify("modeltrace") }, { initializePage: true, api: groupFixture().api });
-  try {
-    await tick();
-    assert.equal(detector.$("candy-panel").hidden, false);
-    assert.equal(detector.$("modeltrace-panel"), null);
-    assert.equal(detector.$("fp-mode"), null);
-    assert.equal(detector.$("fp-principle"), null);
-    const record = { model: "openai/gpt-6.1-sol", model_match: true, status: "partial", time: "2026-10-19T12:00:00Z", duration_ms: 10, concurrency: 3,
-      attribution: { decision: "partial", prediction: "gpt-6-astra", prediction_name: "GPT-6 Astra", probability: null, family_prediction_name: "GPT", used_outputs: 2,
-        results: [{ display_name: "GPT-6 Astra", score: 1.2, probability: null }] },
-      samples: [{ prompt: "fixture prompt", expected_count: 300, parsed_numbers: 200, attempts: 2, accepted: true, text: "fixture output" }] };
-    assert.ok(detector.h.fpOutcome(record).includes("与测试模型一致"));
-    detector.h.showFingerprintDetail(record);
-    assert.ok(detector.$("fp-detail-body").textContent.includes("—"));
-    assert.ok(detector.$("fp-detail-body").textContent.includes("重试 1 次"));
-    const body = detector.$("fp-detail-body");
-    assert.equal(body.querySelectorAll(".fingerprint-summary > div").length, 3);
-    assert.equal(body.querySelectorAll(".fingerprint-rank").length, 1);
-    assert.equal(body.querySelectorAll("details.fingerprint-sample").length, 1);
-    assert.match(body.querySelector(".fingerprint-heading").textContent, /有效回答不足三条，不计算归因概率/);
-    const completed = { ...record, status: "completed", attribution: { ...record.attribution, decision: "", probability: 0.875,
-      used_outputs: 3, results: [{ display_name: "GPT-6 Astra", probability: 0.875 }] } };
-    assert.match(detector.h.fpOutcome(completed), /fingerprint-prediction/);
-    assert.match(detector.h.fpOutcome(completed), /fingerprint-probability mono">87.5%/);
-    detector.h.showFingerprintDetail(completed);
-    assert.equal(body.querySelector(".fingerprint-bar > span").style.width, "87.5%");
-    assert.match(body.querySelector(".fingerprint-summary").textContent, /87.5%/);
-    assert.match(body.querySelector(".fingerprint-summary").textContent, /3 \/ 3/);
-    const mismatch = { ...completed, model_match: false };
-    assert.match(detector.h.fpOutcome(mismatch), /与测试模型不一致/);
-    detector.h.showFingerprintDetail(mismatch);
-    assert.match(body.querySelector(".fingerprint-summary").textContent, /与测试模型不一致/);
-    assert.doesNotMatch(detector.h.fpOutcome({ ...completed, model_match: null }), /与测试模型/);
-    detector.h.showFingerprintDetail({ ...completed, attribution: { ...completed.attribution, probability: null, results: record.attribution.results } });
-    assert.match(body.querySelector(".fingerprint-heading").textContent, /未校准，不计算归因概率/);
-    assert.match(body.querySelector(".fingerprint-rank").textContent, /—/);
-    detector.h.showFingerprintDetail({ ...record, status: "cancelled" });
-    assert.ok(detector.$("fp-detail-body").textContent.includes("测试已停止"));
-    assert.equal(detector.$("fp-detail-body").textContent.includes("候选模型排行"), false);
-    detector.h.showFingerprintDetail({ ...record, attribution: { decision: "not_model", results: null } });
-    assert.ok(detector.$("fp-detail-body").textContent.includes("不像语言模型回答"));
-    assert.match(detector.$("fp-detail-body").querySelector(".detail-note:last-of-type").textContent, /最多相隔三位/);
-    assert.equal(detector.$("fp-detail-body").textContent.includes("候选模型排行"), false);
-  } finally { detector.close(); }
-  const entryFixture = groupFixture();
-  const initialSettings = deferred(), initialGroups = deferred();
-  let settingsReads = 0;
-  let ctx = harness({ auth_token: "synthetic-session", "sub2api-codex-eval.prefs.tab": JSON.stringify("settings") }, {
-    initializePage: true,
-    async api(url) {
-      if (url.includes("/settings/")) { settingsReads++; return initialSettings.promise; }
-      if (url.includes("/groups/all")) { await initialGroups.promise; }
-      return entryFixture.api(url);
-    },
-  });
-  try {
-    await tick();
-    assert.equal(ctx.$("settings-panel").hidden, false);
-    initialSettings.resolve({ ...settings(), group_id: 202 });
-    await tick();
-    initialGroups.resolve();
-    await tick();
-    await tick();
-    for (const [tab, prefix] of [["candy", ""], ["fingerprint", "fp-"], ["pelican", "pl-"]]) {
-      ctx.$("tab-" + tab).click();
-      assert.equal(ctx.$(tab + "-panel").hidden, false);
-      assert.deepEqual([...ctx.$(prefix + "group").options].map((option) => option.textContent), ["A", "B"]);
-      assert.equal(ctx.$(prefix + "group").value, "202");
-      assert.deepEqual([...ctx.$(prefix + "rows").querySelectorAll("[data-row]")].map((row) => Number(row.dataset.row)).sort((a, b) => a - b), [22, 33, 55, 66, 77]);
-    }
-    assert.equal(settingsReads, 1, "Startup must finish one settings read before loading the catalog");
-    ctx.$("tab-settings").click();
-    await tick();
-    assert.equal(settingsReads, 2, "Later Settings entry must still refresh native settings");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    ctx.h.setModels(["provider/raw", "gpt-6.1-sol"]);
-    ctx.h.fillModels();
-    assert.equal(ctx.$("model-select").value, "saved/literal");
-    for (const id of ["model", "fp-model", "pl-model", "siwc-model"]) {
-      ctx.h.setModels(["provider/raw", "gpt-6.1-sol"]);
-      ctx.h.fillModels();
-      choose(ctx, id, "provider/raw");
-      assert.equal(ctx.$(id).value, "provider/raw");
-      const select = ctx.$(id + "-select");
-      select.selectedIndex = select.options.length - 1;
-      select.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-      assert.equal(ctx.$(id).hidden, false, id);
-      ctx.$(id).value = "custom/literal-" + id;
-      ctx.$(id).dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-      ctx.h.setModels([]);
-      ctx.h.fillModels();
-      assert.equal(ctx.$(id).value, "custom/literal-" + id);
-    }
-    ctx.$("model").value = "";
-    ctx.h.fillModels();
-    assert.equal(ctx.$("model").value, "", "A refresh must retain an unfinished custom value");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    ctx.h.fillModels();
-    const ids = ["model", "fp-model", "pl-model", "siwc-model"];
-    for (const id of ids) {
-      const select = ctx.$(id + "-select");
-      select.selectedIndex = select.options.length - 1;
-      select.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-      ctx.$(id).value = "typed/" + id;
-      ctx.$(id).dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    }
-    for (const [id, value] of [["runs", "7"], ["fp-concurrency", "3"], ["effort", "high"], ["pl-effort", "max"]]) {
-      ctx.$(id).value = value;
-      ctx.$(id).dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    }
-    const preferences = Object.fromEntries(Object.entries(ctx.w.localStorage));
-    const reloaded = harness(preferences);
-    try {
-      reloaded.h.fillModels();
-      for (const id of ids) assert.equal(reloaded.$(id).value, "typed/" + id, "Reload before blur lost " + id);
-      for (const [id, value] of [["runs", "7"], ["fp-concurrency", "3"], ["effort", "high"], ["pl-effort", "max"]]) {
-        assert.equal(reloaded.$(id).value, value, "Reload before blur lost " + id);
-      }
-    } finally { reloaded.close(); }
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const saveResponse = deferred();
-    const writes = [];
-    let persisted = settings();
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.includes("/accounts?")) return { pages: 1, items: [] };
-      if (url.endsWith("/inspection/state")) return idle;
-      if (url.endsWith("/state")) return emptyState();
-      if (options.method === "PUT") {
-        writes.push({ ...options.body });
-        persisted = { ...options.body, ntfy_password: "", bark_url: "", ntfy_password_configured: true };
-        return writes.length === 1 ? saveResponse.promise : { ...persisted };
-      }
-      return { ...persisted };
-    });
-    await ctx.h.loadInspectionSettings();
-    const form = ctx.$("inspection-settings");
-    ctx.h.setInspectionRemovedModels(["saved/absent-model"]);
-    for (const [name, value] of [["ntfy_topic", "saved-topic"], ["ntfy_password", "fixture-secret"]]) {
-      const field = form.elements.namedItem(name);
-      field.value = value;
-      field.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    }
-    form.dispatchEvent(new ctx.w.Event("submit", { bubbles: true, cancelable: true }));
-    await tick();
-    const wait = form.elements.namedItem("min_wait_minutes");
-    wait.value = "22";
-    wait.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    ctx.h.setInspectionRemovedModels(["newer/absent-model"]);
-    const secret = form.elements.namedItem("ntfy_password");
-    secret.value = "newer-secret";
-    secret.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    saveResponse.resolve({ ...persisted });
-    await tick();
-    assert.equal(wait.value, "22", "A save response must preserve a later edit to another field");
-    assert.deepEqual([...persisted.degraded_remove_models], ["saved/absent-model"]);
-    assert.deepEqual([...ctx.h.inspectionRemovedModels()], ["newer/absent-model"], "A save must preserve newer model-list edits");
-    assert.equal(writes[0].ntfy_password, "fixture-secret");
-    assert.equal(secret.value, "newer-secret", "A save must preserve a newer secret draft");
-    assert.equal(secret.placeholder, "已配置，留空保持不变");
-    assert.equal(ctx.$("inspection-save-status").textContent, "");
-    await ctx.h.saveInspectionSettings();
-    assert.equal(writes[1].ntfy_password, "newer-secret");
-    assert.equal(secret.value, "newer-secret", "A successful save must retain the masked input");
-    assert.equal(secret.type, "password");
-    assert.equal(ctx.h.dirty(), 0);
-    secret.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(ctx.h.dirty(), 0, "Blur after a successful secret autosave must not mark it dirty again");
-    const topic = form.elements.namedItem("ntfy_topic");
-    topic.value = "unrelated-edit";
-    topic.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    await ctx.h.saveInspectionSettings();
-    assert.equal(writes[2].ntfy_password, "", "An unrelated save must not resubmit the retained secret");
-    assert.equal(secret.value, "newer-secret");
-    persisted.ntfy_topic = "saved-in-another-session";
-    await ctx.h.loadInspectionSettings();
-    assert.equal(secret.value, "newer-secret", "Settings reentry must retain the masked session value");
-    assert.equal(form.elements.namedItem("ntfy_topic").value, persisted.ntfy_topic, "A submitted field must no longer remain dirty");
-    assert.equal(wait.value, "22");
-    assert.deepEqual([...ctx.h.inspectionRemovedModels()], ["newer/absent-model"]);
-    const reloaded = harness();
-    try {
-      reloaded.h.fillInspectionSettings(persisted);
-      const emptySecret = reloaded.$("inspection-settings").elements.namedItem("ntfy_password");
-      assert.equal(emptySecret.value, "", "A fresh page must not restore the session secret");
-      assert.equal(emptySecret.placeholder, "已配置，留空保持不变");
-    } finally { reloaded.close(); }
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const oldRead = deferred();
-    let pendingRead = false;
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.includes("/accounts?")) return { pages: 1, items: [] };
-      if (url.endsWith("/inspection/state")) return idle;
-      if (url.endsWith("/state")) return emptyState();
-      if (options.method === "PUT") return { ...options.body };
-      return pendingRead ? oldRead.promise : settings();
-    });
-    await ctx.h.loadInspectionSettings();
-    pendingRead = true;
-    const loading = ctx.h.loadInspectionSettings();
-    await tick();
-    ctx.$("inspection-model").value = "newly/saved";
-    ctx.$("inspection-model").dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    ctx.$("inspection-settings").dispatchEvent(new ctx.w.Event("submit", { bubbles: true, cancelable: true }));
-    await tick();
-    oldRead.resolve(settings());
-    await loading;
-    assert.equal(ctx.$("inspection-model").value, "newly/saved", "An older GET must not replace a completed save");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    let persisted = settings();
-    ctx.h.setAPI(async (url) => {
-      if (url.includes("/accounts?")) return { pages: 1, items: [] };
-      if (url.endsWith("/inspection/state")) return idle;
-      if (url.endsWith("/state")) return emptyState();
-      return { ...persisted };
-    });
-    await ctx.h.loadInspectionSettings();
-    persisted = { ...persisted, model: "saved/other-session", min_wait_minutes: 21, max_wait_minutes: 32 };
-    await ctx.h.loadInspectionSettings();
-    assert.equal(ctx.$("inspection-model").value, persisted.model, "Reopening settings must read saved native values");
-    assert.equal(ctx.$("inspection-settings").elements.namedItem("min_wait_minutes").value, "21");
-    ctx.$("inspection-model").value = "newer/unsaved";
-    ctx.$("inspection-model").dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    persisted = { ...persisted, model: "saved/newer-session", max_wait_minutes: 33 };
-    await ctx.h.loadInspectionSettings();
-    assert.equal(ctx.$("inspection-model").value, "newer/unsaved", "A reread must preserve unsaved fields");
-    assert.equal(ctx.$("inspection-settings").elements.namedItem("max_wait_minutes").value, "33");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const invalid = { ...settings(), degraded_priority: 5 };
-    let writes = 0;
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.endsWith("/inspection/state")) return idle;
-      if (options.method === "PUT") { writes++; throw new Error("priority pair must be corrected"); }
-      return invalid;
-    });
-    await ctx.h.loadInspectionSettings();
-    const form = ctx.$("inspection-settings");
-    const adjustment = form.elements.namedItem("adjust_priority");
-    const degraded = form.elements.namedItem("degraded_priority");
-    assert.equal(ctx.$("inspection-priority-fields").hidden, true);
-    ctx.h.validateInspectionFields();
-    assert.notEqual(degraded.validationMessage, "", "Autosave must reject an invalid collapsed priority pair");
-    adjustment.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    form.dispatchEvent(new ctx.w.Event("submit", { bubbles: true, cancelable: true }));
-    await tick();
-    assert.equal(writes, 0, "An invalid pair must not be saved");
-    assert.equal(ctx.$("inspection-save-status").textContent, "降级优先级须大于正常优先级");
-    adjustment.checked = true;
-    adjustment.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(ctx.$("inspection-priority-fields").hidden, false);
-    assert.notEqual(degraded.validationMessage, "", "enabling adjustment must validate the visible priority pair");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    ctx.h.fillInspectionSettings(settings());
-    const form = ctx.$("inspection-settings");
-    assert.equal(form.elements.namedItem("ntfy_password").value, "");
-    assert.equal(form.elements.namedItem("ntfy_password").placeholder, "已配置，留空保持不变");
-    ctx.h.fillInspectionSettings({ ...settings(), ntfy_password_configured: false });
-    assert.equal(form.elements.namedItem("ntfy_password").placeholder, "");
-    assert.equal(form.elements.namedItem("bark_url").placeholder, "");
-    const adjustment = form.elements.namedItem("adjust_priority");
-    const normal = form.elements.namedItem("normal_priority");
-    assert.equal(ctx.$("inspection-priority-fields").hidden, true);
-    assert.equal(normal.value, "10");
-    adjustment.checked = true;
-    adjustment.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(ctx.$("inspection-priority-fields").hidden, false);
-    normal.value = "0";
-    assert.equal(normal.checkValidity(), false);
-    normal.value = "1";
-    assert.equal(normal.checkValidity(), true);
-    adjustment.checked = false;
-    adjustment.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(ctx.$("inspection-priority-fields").hidden, true);
-    assert.equal(normal.value, "1");
-    assert.equal(form.elements.namedItem("test_type").value, "candy");
-    assert.equal(form.elements.namedItem("include_patterns").value, "");
-    assert.equal(form.elements.namedItem("exclude_patterns").value, "");
-    const autoGrid = ctx.$("inspection-auto-fields").querySelector(".settings-grid");
-    assert.equal(autoGrid.children.length, 6, "Inspection auto fields must use a 3-row 2-column grid");
-    assert.ok(autoGrid.children[0].contains(ctx.$("inspection-model")));
-    assert.ok(autoGrid.children[1].contains(form.elements.namedItem("effort")));
-    assert.ok(autoGrid.children[1].contains(form.elements.namedItem("test_type")));
-    assert.ok(autoGrid.children[4].contains(form.elements.namedItem("include_patterns")));
-    assert.ok(autoGrid.children[5].contains(form.elements.namedItem("exclude_patterns")));
-    assert.equal(ctx.$("inspection-ntfy-configured"), null);
-    assert.equal(ctx.$("inspection-bark-configured"), null);
-    const header = ctx.$("candy-credentials").querySelector(".credential-head");
-    const fpHeader = ctx.$("fp-credentials").querySelector(".credential-head");
-    assert.equal(ctx.$("inspection-runtime"), null);
-    assert.equal(ctx.$("inspection-round-summary"), null);
-    assert.equal(ctx.$("inspection-status").parentElement, header);
-    assert.equal(ctx.$("inspection-runtime-error"), null);
-    assert.equal(ctx.$("candy-settings-status"), null);
-    for (const prefix of ["fp-", "pl-", "siwc-"]) assert.equal(ctx.$(prefix + "rows").parentElement.querySelector(".inspection-status"), null);
-    ctx.h.renderInspectionState(idle);
-    assert.equal(ctx.$("inspection-status").hidden, true);
-    assert.equal(ctx.$("inspection-phase").textContent, "");
-    assert.equal(ctx.$("inspection-next").textContent, "");
-    ctx.h.renderInspectionState({ ...idle, enabled: true, next_run_at: "2026-10-17T12:00:00Z" });
-    assert.equal(ctx.$("inspection-status").hidden, false);
-    assert.ok(ctx.$("inspection-next").textContent.startsWith("下次巡检："));
-    form.elements.namedItem("test_type").value = "fingerprint";
-    form.elements.namedItem("test_type").dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(ctx.$("inspection-status").parentElement, fpHeader, "Fingerprint test_type must move #inspection-status to #fp-credentials");
-    form.elements.namedItem("test_type").value = "candy";
-    form.elements.namedItem("test_type").dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(ctx.$("inspection-status").parentElement, header, "Candy test_type must move #inspection-status back to #candy-credentials");
-    ctx.h.renderInspectionState({ ...idle, running: true, phase: "testing", started_at: "2026-10-17T12:00:00Z", done: 1, total: 2 });
-    assert.equal(ctx.$("inspection-phase").textContent, "正在测试");
-    assert.equal(ctx.$("inspection-progress").textContent, "账户进度：1/2");
-    ctx.h.renderInspectionState({ ...idle, phase: "failed", error: "actual fixture failure" });
-    assert.equal(ctx.$("inspection-status").hidden, true);
-    assert.equal(ctx.$("inspection-runtime-error"), null);
-    assert.equal(ctx.$("inspection-phase").textContent, "");
-    assert.equal(ctx.$("settings-panel").textContent.includes("actual fixture failure"), false);
-    assert.equal(header.hidden, false);
-    ctx.h.renderInspectionState({ ...idle, phase: "completed", started_at: "2026-10-17T12:00:00Z", done: 2, total: 2 });
-    assert.equal(ctx.$("inspection-phase").textContent, "");
-    assert.equal(ctx.$("inspection-progress").textContent, "");
-    assert.equal(ctx.$("inspection-status").hidden, true);
-    assert.equal(header.hidden, false);
-    ctx.h.renderInspectionState({ ...idle, phase: "completed", next_run_at: "2026-10-17T12:30:00Z" });
-    assert.equal(ctx.$("inspection-status").hidden, false);
-    assert.ok(ctx.$("inspection-next").textContent.startsWith("下次巡检："));
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    let state = idle;
-    let saved;
-    const actions = [];
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.includes("/accounts?")) return { pages: 1, items: [] };
-      if (url.endsWith("/inspection/state")) return state;
-      if (url.endsWith("/state")) return emptyState();
-      if (options.method === "PUT") { saved = options.body; return saved; }
-      if (options.method === "POST") {
-        actions.push(url);
-        state = url.endsWith("/start") ? { ...idle, running: true, phase: "testing",
-          started_at: "2026-10-17T12:00:00Z", done: 1, total: 2,
-          results: [{ account_name: "fixture", priority: 10, tests: 1, outcome: "testing" }] }
-          : { ...state, running: false, phase: "cancelled" };
-        return state;
-      }
-      return settings();
-    });
-    await ctx.h.loadInspectionSettings();
-    const form = ctx.$("inspection-settings");
-    const enabled = ctx.$("inspection-enabled");
-    const fields = ctx.$("inspection-auto-fields");
-    assert.equal(fields.hidden, true);
-    for (const input of [enabled, form.elements.namedItem("adjust_priority"), form.elements.namedItem("control_models"), form.elements.namedItem("notify_enabled")]) {
-      assert.ok(input.getAttribute("aria-label"));
-      assert.equal(input.closest("label").textContent.trim(), "", "Header switches must have no visible captions");
-    }
-    const modelSwitch = form.elements.namedItem("control_models"), modelFields = ctx.$("inspection-model-fields");
-    const notifySwitch = form.elements.namedItem("notify_enabled"), notifyFields = ctx.$("inspection-notification-fields");
-    assert.equal(notifySwitch.checked, true);
-    assert.equal(notifyFields.hidden, false);
-    const topic = form.elements.namedItem("ntfy_topic");
-    topic.value = "retained-topic";
-    topic.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    notifySwitch.checked = false;
-    notifySwitch.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(notifyFields.hidden, true);
-    assert.equal(topic.value, "retained-topic");
-    assert.equal(modelFields.hidden, true);
-    assert.equal(modelSwitch.closest("section").previousElementSibling.querySelector("h2").textContent, "优先级");
-    assert.equal(modelFields.querySelectorAll("small,[title]").length, 0);
-    assert.deepEqual([...ctx.$("inspection-model-tags").querySelectorAll(".model-tag > span")].map((node) => node.textContent), settings().degraded_remove_models);
-    modelSwitch.checked = true;
-    modelSwitch.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(modelFields.hidden, false);
-    assert.equal(fields.hidden, true, "Model control is independent from automatic scheduling");
-    ctx.h.setModels(["catalog/extra", "gpt-6.1-sol"]);
-    ctx.h.fillModels();
-    ctx.$("inspection-model-trigger").click();
-    assert.equal(ctx.$("inspection-model-dropdown").hidden, false);
-    assert.equal(ctx.$("inspection-model-trigger").getAttribute("aria-expanded"), "true");
-    assert.ok(modelFields.querySelector('[data-inspection-model="gpt-6-astra"]'), "Saved models absent from the catalog remain options");
-    ctx.$("inspection-model-search").value = "catalog";
-    ctx.$("inspection-model-search").dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    assert.equal(ctx.$("inspection-model-options").children.length, 1);
-    ctx.$("inspection-model-options").firstElementChild.click();
-    assert.ok(ctx.h.inspectionRemovedModels().includes("catalog/extra"));
-    modelFields.querySelector('[data-remove-model="catalog/extra"]').click();
-    assert.ok(!ctx.h.inspectionRemovedModels().includes("catalog/extra"));
-    ctx.$("inspection-model-search").dispatchEvent(new ctx.w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    assert.equal(ctx.$("inspection-model-dropdown").hidden, true);
-    assert.equal(ctx.w.document.activeElement, ctx.$("inspection-model-trigger"));
-    ctx.$("inspection-model-trigger").click();
-    ctx.$("inspection-save-status").click();
-    assert.equal(ctx.$("inspection-model-dropdown").hidden, true);
-    ctx.h.setModels([]);
-    ctx.h.fillModels();
-    ctx.$("inspection-model-custom").value = " custom/absent ";
-    ctx.$("inspection-model-custom").dispatchEvent(new ctx.w.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-    assert.ok(ctx.h.inspectionRemovedModels().includes("custom/absent"), "An empty catalog permits custom models");
-    assert.equal(ctx.$("inspection-model-custom").value, "");
-    modelSwitch.checked = false;
-    modelSwitch.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(modelFields.hidden, true);
-    for (const [id, panel] of [["inspection-start", "settings"], ["inspection-stop", "settings"], ["inspection-status", "candy"]]) {
-      assert.equal(fields.contains(ctx.$(id)), false, id + " must remain outside collapsed configuration");
-      assert.equal(ctx.$(panel + "-panel").contains(ctx.$(id)), true, id + " belongs to " + panel);
-    }
-    enabled.checked = true;
-    enabled.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(fields.hidden, false);
-    ctx.h.updateModelPicker("inspection-model", [], "custom/collapsed-model");
-    form.elements.namedItem("min_wait_minutes").value = "22";
-    form.elements.namedItem("max_wait_minutes").value = "31";
-    form.elements.namedItem("max_tests_per_account").value = "2";
-    enabled.checked = false;
-    enabled.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(fields.hidden, true);
-    form.dispatchEvent(new ctx.w.Event("submit", { bubbles: true, cancelable: true }));
-    await tick();
-    assert.equal(saved.enabled, false);
-    assert.equal(saved.model, "custom/collapsed-model");
-    assert.equal(saved.min_wait_minutes, 22);
-    assert.equal(saved.max_wait_minutes, 31);
-    assert.equal(saved.max_tests_per_account, 2);
-    assert.equal(saved.control_models, false);
-    assert.equal(saved.notify_enabled, false);
-    assert.equal(saved.ntfy_topic, "retained-topic");
-    assert.equal(notifySwitch.checked, false);
-    assert.equal(notifyFields.hidden, true);
-    assert.deepEqual([...saved.degraded_remove_models], [...settings().degraded_remove_models, "custom/absent"]);
-    assert.equal(fields.hidden, true);
-    assert.equal(ctx.$("inspection-start").disabled, false);
-    ctx.$("inspection-start").click();
-    await tick();
-    assert.equal(ctx.$("inspection-stop").disabled, false);
-    assert.equal(ctx.$("inspection-phase").textContent, "正在测试");
-    assert.equal(ctx.$("inspection-progress").textContent, "账户进度：1/2");
-    assert.equal(ctx.$("inspection-results"), null);
-    assert.equal(fields.hidden, true);
-    ctx.$("inspection-stop").click();
-    await tick();
-    assert.equal(ctx.$("inspection-phase").textContent, "巡检已停止");
-    assert.deepEqual(actions.map((url) => url.split("/").pop()), ["start", "stop"]);
-    enabled.checked = true;
-    enabled.dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(fields.hidden, false);
-    assert.equal(form.elements.namedItem("min_wait_minutes").value, "22");
-    assert.equal(ctx.$("inspection-model").value, "custom/collapsed-model");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const firstLoad = deferred();
-    const saveResponse = deferred();
-    let saved;
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.includes("/accounts?")) return { pages: 1, items: [{ id: 1, name: "first" }] };
-      if (url.endsWith("/models")) throw new Error("active catalog error");
-      if (url.endsWith("/inspection/state")) return idle;
-      if (url.endsWith("/state")) return emptyState();
-      if (options.method === "PUT") { saved = options.body; return saveResponse.promise; }
-      return firstLoad.promise;
-    });
-    const loading = ctx.h.loadInspectionSettings();
-    ctx.$("inspection-model").value = "edited/before-load";
-    ctx.$("inspection-model").dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    firstLoad.resolve(settings());
-    await loading;
-    assert.equal(ctx.$("inspection-model").value, "edited/before-load");
-    assert.equal(ctx.$("inspection-catalog-error"), null);
-    assert.equal(ctx.h.saved(), true, "Catalog failure must not block a valid saved/custom model");
-    ctx.h.updateModelPicker("inspection-model", [], "custom/exact-model");
-    ctx.$("inspection-settings").dispatchEvent(new ctx.w.Event("submit", { bubbles: true, cancelable: true }));
-    await tick();
-    assert.equal(saved.model, "custom/exact-model");
-    assert.equal(saved.test_type, "candy");
-    assert.deepEqual([...saved.include_patterns], []);
-    assert.deepEqual([...saved.exclude_patterns], []);
-    assert.equal(saved.ntfy_password, "");
-    assert.equal(saved.bark_url, "");
-    ctx.$("inspection-model").value = "newer/unsaved-edit";
-    ctx.$("inspection-model").dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    saveResponse.resolve({ ...saved, ntfy_password_configured: true });
-    await tick();
-    assert.equal(ctx.$("inspection-model").value, "newer/unsaved-edit");
-    assert.equal(ctx.$("inspection-save-status").textContent, "");
-    ctx.h.fillInspectionSettings(saved);
-    assert.equal(ctx.$("inspection-model-select").value, "custom/exact-model");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    const prefixes = ["", "fp-", "pl-"];
-    const submissions = [];
-    ctx.h.setAPI(fixture.api);
-    ctx.h.setUpdate((_path, options) => submissions.push(options.body));
-    ctx.h.setGroup(101);
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(fixture.data);
-    ctx.h.fillCredentialTypes();
-    ctx.h.render();
-    const ids = (prefix) => [...ctx.$(prefix + "rows").querySelectorAll("[data-row]")].map((row) => Number(row.dataset.row)).sort((a, b) => a - b);
-    for (const prefix of prefixes) assert.deepEqual(ids(prefix), [11, 33], prefix);
-    ctx.$("pl-variant").value = "all-in-one";
-    ctx.$("pl-variant").dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    for (const [prefix, run] of prefixes.map((prefix, i) => [prefix, [ctx.h.runCandy, ctx.h.runFingerprint, ctx.h.runPelican][i]])) {
-      const targets = ctx.h.targetsFor(ctx.h.batchCredentials(prefix, new Set()).map((a) => a.id));
-      await run({ targets });
-    }
-    assert.deepEqual(submissions.map((body) => [...body.targets].map((target) => target.account_id).sort((a, b) => a - b)),
-      [[11, 33], [11, 33], [11, 33]]);
-    assert.ok(submissions.every((body) => body.targets.every((target) => target.group_id === 101)));
-    assert.equal(submissions[2].variant, "all-in-one");
-    ctx.$("pl-rows").querySelector('[data-pl-run="11"]').click();
-    assert.equal(submissions.at(-1).variant, "all-in-one");
-    assert.deepEqual([...submissions.at(-1).targets].map((target) => target.account_id), [11]);
-    ctx.$("pl-variant").value = "original";
-    ctx.$("pl-variant").dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-    assert.equal(submissions[2].variant, "all-in-one", "Changing the toolbar cannot change an admitted payload");
-    const modelRequests = fixture.calls.filter((url) => url.endsWith("/models")).length;
-    await ctx.h.refreshCatalog();
-    assert.equal(fixture.calls.filter((url) => url.endsWith("/models")).length, modelRequests, "Unchanged inventory must reuse raw models");
-    fixture.accounts.find((a) => a.id === 11).group_ids = [202];
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(fixture.data);
-    ctx.h.render();
-    for (const prefix of prefixes) assert.deepEqual(ids(prefix), [33], "An ordinary poll must remove moved accounts: " + prefix);
-    assert.deepEqual([...ctx.h.targetsFor(["11", "33"])].map((target) => target.account_id), [33]);
-    fixture.accounts.find((a) => a.id === 11).group_ids = [101];
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(fixture.data);
-    await ctx.h.loadInspectionState();
-    ctx.h.render();
-    for (const prefix of prefixes) assert.deepEqual(ids(prefix), [11, 33], "Inspection polling must not replace inventory: " + prefix);
-    ctx.h.setGroup(202);
-    assert.equal(ctx.$("pl-variant").value, "original");
-    assert.equal(ctx.h.targetsFor(["11"]).length, 0, "A stale row cannot produce a target for a new group");
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(fixture.data);
-    ctx.h.fillCredentialTypes();
-    ctx.h.render();
-    for (const prefix of prefixes) {
-      assert.deepEqual(ids(prefix), [22, 33, 55, 66, 77]);
-      assert.deepEqual([...ctx.h.batchCredentials(prefix, new Set())].map((a) => Number(a.id)).sort((a, b) => a - b), [22, 33]);
-    }
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    const stale = deferred();
-    let held = false;
-    ctx.h.setAPI(async (url) => {
-      const query = new URL(url, "http://fixture").searchParams;
-      if (url.includes("/accounts?") && query.get("group") === "101" && query.get("page") === "2") {
-        held = true;
-        return stale.promise;
-      }
-      return fixture.api(url);
-    });
-    ctx.h.setGroup(101);
-    const old = ctx.h.refreshCatalog();
-    await tick();
-    assert.equal(held, true);
-    ctx.h.setGroup(202);
-    await ctx.h.refreshCatalog();
-    stale.resolve({ pages: 2, items: fixture.accounts.filter((a) => a.id === 33) });
-    await old;
-    ctx.h.setCredentials(fixture.data);
-    ctx.h.fillCredentialTypes();
-    for (const prefix of ["", "fp-", "pl-"]) {
-      ctx.h.fillPlanFilter(prefix);
-      assert.ok([...ctx.h.visibleCredentials(prefix)].every((a) => a.group_ids.includes(202)), "Late group A responses cannot commit into B");
-    }
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    fixture.data.candy["33"] = [{ run_id: "inspection-run:1", time: "2026-10-17T12:00:00Z", model: "saved/literal",
-      effort: "low", ok: true, answer: "**shared Candy answer**", duration_ms: 20, input_tokens: 10, output_tokens: 4 }];
-    ctx.h.setAPI(fixture.api);
-    ctx.h.setGroup(101);
-    ctx.h.fillInspectionSettings(settings());
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(fixture.data);
-    ctx.h.render();
-    await ctx.h.loadInspectionState();
-    const list = ctx.$("rows");
-    const row = list.querySelector('[data-row="33"]').closest(".row");
-    assert.equal(row.querySelector(".name").textContent, "shared", "Native identity must win over the result snapshot name");
-    assert.equal(row.querySelector(".row-summary"), null);
-    assert.equal(ctx.$("inspection-runtime-error"), null);
-    assert.equal(ctx.$("candy-panel").textContent.includes("notification error"), false);
-    assert.equal(ctx.$("settings-panel").textContent.includes("notification error"), false);
-    assert.ok(list.querySelector("[data-candy-run]"));
-    assert.equal(ctx.$("inspection-clear"), null);
-    assert.equal(ctx.$("inspection-select-all"), null);
-    const mark = row.querySelector("[data-auth]");
-    assert.ok(ctx.h.candyTip(mark).includes("<strong>shared Candy answer</strong>"));
-    row.querySelector("[data-row]").click();
-    const openRow = list.querySelector('[data-row="33"]').closest(".row");
-    assert.ok(openRow.querySelector(".history-card .answer-content").innerHTML.includes("<strong>shared Candy answer</strong>"));
-    const answer = openRow.querySelector("[data-answer]");
-    answer.click();
-    assert.equal(answer.getAttribute("aria-expanded"), "true");
-    const node = openRow.querySelector("[data-row]");
-    ctx.h.renderInspectionState({ ...idle, results: [{ account_id: 33, priority: 10, tests: 2, outcome: "testing" }] });
-    assert.equal(list.querySelector('[data-row="33"]'), node, "Shared list patching must keep the existing row node");
-    ctx.h.fillCredentialTypes();
-    ctx.$("credential-type").value = "openai:oauth";
-    ctx.h.render();
-    assert.deepEqual([...list.querySelectorAll("[data-row]")].map((entry) => Number(entry.dataset.row)), [33]);
-    ctx.h.showLogin("fixture session ended");
-    assert.equal(ctx.$("inspection-results"), null);
-    assert.equal(ctx.h.candyTip(mark), "", "Session reset must discard inspection records");
-  } finally { ctx.close(); }
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    fixture.data.candy["33"] = [{ time: "2026-10-17T12:00:00Z", model: "saved/literal", error: "original test error" }];
-    const delayedInventory = deferred();
-    const save = deferred();
-    let delay = false, failSave = false;
-    const writes = [];
-    ctx.h.setGroup(101);
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.endsWith("/codex-eval-inspection") && options.method === "PUT") {
-        writes.push(options.body);
-        if (failSave) throw new Error("fixture save failure");
-        await save.promise;
-        fixture.accounts.find((a) => a.id === 33).extra = { codex_eval_inspection_enabled: options.body.enabled };
-        return { account_id: 33, enabled: options.body.enabled };
-      }
-      if (delay && url.includes("/accounts?")) await delayedInventory.promise;
-      return fixture.api(url);
-    });
-    await ctx.h.load();
-    ctx.h.selectCandy("33");
-    ctx.$("rows").querySelector('[data-row="33"]').click();
-    const row = ctx.$("rows").querySelector('[data-row="33"]');
-    const button = row.querySelector("[data-candy-run]");
-    const before = button.outerHTML;
-    assert.equal(row.querySelector("[data-candy-select]").checked, true);
-    assert.ok(row.closest(".row").querySelector(".answer-content").textContent.includes("original test error"));
-    delay = true;
-    const refreshing = ctx.h.load();
-    await tick();
-    assert.equal(ctx.$("rows").querySelector('[data-row="33"]'), row);
-    assert.equal(row.querySelector("[data-candy-run]").outerHTML, before);
-    assert.equal(row.querySelector("[data-candy-select]").checked, true);
-    assert.ok(row.closest(".row").classList.contains("open"));
-    delay = false;
-    delayedInventory.resolve();
-    await refreshing;
-    assert.equal(ctx.$("rows").querySelector('[data-row="33"]'), row);
-    assert.equal(row.querySelector("[data-candy-run]").outerHTML, before);
-    assert.equal(row.querySelector("[data-candy-select]").checked, true);
-    assert.ok(row.closest(".row").classList.contains("open"));
-    assert.ok(ctx.$("candy-credentials").querySelector(".list-head").textContent.includes("启用自动巡检"));
-    for (const prefix of ["fp-", "pl-"]) assert.equal(ctx.$(prefix + "rows").querySelector("[data-inspection-enable]"), null);
-    assert.equal(row.querySelector("[data-enable]").getAttribute("aria-label"), "启用此账户");
-    const saving = ctx.h.setAccountInspection("33", false);
-    await tick();
-    await ctx.h.load();
-    assert.equal(row.querySelector("[data-inspection-enable]").checked, false);
-    assert.equal(row.querySelector("[data-inspection-enable]").disabled, true);
-    assert.equal(row.querySelector("[data-enable]").checked, true);
-    assert.equal(ctx.$("rows").querySelector('[data-inspection-enable="11"]').checked, true);
-    assert.equal(ctx.$("inspection-enabled").checked, false);
-    save.resolve();
-    await saving;
-    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [{ enabled: false }]);
-    assert.equal(row.querySelector("[data-inspection-enable]").checked, false);
-    assert.equal(row.querySelector("[data-inspection-enable]").disabled, false);
-    failSave = true;
-    await ctx.h.setAccountInspection("33", true);
-    assert.equal(row.querySelector("[data-inspection-enable]").checked, false);
-    assert.equal(row.querySelector("[data-inspection-enable]").disabled, false);
-    assert.ok(row.querySelector(".inspection-cell [role=alert]").textContent.includes("fixture save failure"));
-    assert.equal(ctx.$("inspection-save-status").textContent, "");
-    assert.equal(ctx.$("inspection-runtime-error"), null);
-    ctx.h.setAPI(async () => { throw new Error("hidden runtime read failure"); });
-    await ctx.h.loadInspectionState();
-    assert.equal(ctx.$("candy-panel").textContent.includes("hidden runtime read failure"), false);
-    assert.equal(ctx.$("settings-panel").textContent.includes("hidden runtime read failure"), false);
-  } finally { ctx.close(); }
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    let inventoryFailed = false;
-    let modelFailed = false;
-    const starts = [];
-    ctx.h.setGroup(101);
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.includes("/accounts?") && inventoryFailed) throw new Error("fixture inventory offline");
-      if (url.endsWith("/models") && modelFailed) throw new Error("fixture model error");
-      if (url.endsWith("/start")) { starts.push(options.body); return { started: [], busy: [], unavailable: [] }; }
-      return fixture.api(url);
-    });
-    await ctx.h.load();
-    const oldTargets = ctx.h.targetsFor(["11"]);
-    assert.equal(oldTargets.length, 1);
-    fixture.accounts.find((a) => a.id === 11).group_ids = [202];
-    inventoryFailed = true;
-    await ctx.h.load();
-    assert.equal(ctx.$("catalog-error").hidden, false);
-    assert.ok(ctx.$("catalog-error").textContent.includes("fixture inventory offline"));
-    assert.equal(ctx.h.targetsFor(["11", "33"]).length, 0);
-    for (const prefix of ["", "fp-", "pl-"]) {
-      assert.equal(ctx.$(prefix + "run-batch").disabled, true);
-      assert.equal(ctx.$(prefix + "rows").querySelector("[data-row] > button").disabled, true);
-    }
-    for (const run of [ctx.h.runCandy, ctx.h.runFingerprint, ctx.h.runPelican]) await run({ targets: oldTargets });
-    assert.equal(starts.length, 0, "Neither row nor batch helpers may submit targets from a failed inventory refresh");
-    inventoryFailed = false;
-    await ctx.h.load();
-    assert.equal(ctx.$("catalog-error").hidden, true);
-    assert.deepEqual([...ctx.h.targetsFor(["11", "33"])].map((target) => target.account_id), [33]);
-    assert.equal(ctx.$("run-batch").disabled, false);
-    ctx.$("rows").querySelector("[data-candy-run]").click();
-    await tick();
-    assert.equal(starts.length, 1, "A successful inventory refresh must restore row starts");
-    modelFailed = true;
-    await ctx.h.load({ refresh: true });
-    assert.equal(ctx.$("catalog-error").hidden, false);
-    assert.ok(ctx.$("catalog-error").textContent.includes("fixture model error"));
-    assert.equal(ctx.$("run-batch").disabled, false, "Raw-model discovery failure must not invalidate fresh account membership");
-    await ctx.h.runCandy({ targets: ctx.h.targetsFor(["33"]) });
-    assert.equal(starts.length, 2, "A literal model remains usable with a fresh inventory");
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    fixture.accounts.find((a) => a.id === 11).priority = 99;
-    fixture.accounts.find((a) => a.id === 33).extra = { codex_eval_inspection_verdict: "degraded" };
-    fixture.data.candy["33"] = [{ run_id: "retained:1", time: "2026-10-17T12:00:00Z", model: "saved/literal",
-      effort: "low", ok: true, answer: "retained Candy record", duration_ms: 20, input_tokens: 10, output_tokens: 4 }];
-    let stateFailed = false;
-    const starts = [];
-    ctx.h.setGroup(101);
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.endsWith("/state") && stateFailed) throw new Error("fixture evaluation state offline");
-      if (url.endsWith("/start")) { starts.push(options.body); return { started: [], busy: [], unavailable: [] }; }
-      return fixture.api(url);
-    });
-    await ctx.h.load();
-    for (const prefix of ["", "fp-", "pl-"]) {
-      const list = ctx.$(prefix + "rows");
-      const tags = [...list.querySelectorAll('[data-row="33"] .tag')];
-      assert.equal(tags.filter((tag) => tag.textContent === "降级").length, 1);
-      assert.ok(tags.some((tag) => tag.textContent === "P10"));
-      assert.equal([...list.querySelectorAll('[data-row="11"] .tag')].some((tag) => tag.textContent === "降级"), false);
-    }
-    fixture.accounts.find((a) => a.id === 11).group_ids = [202];
-    Object.assign(fixture.accounts.find((a) => a.id === 33), { name: "shared updated", priority: 99,
-      extra: { codex_eval_inspection_verdict: "normal" } });
-    stateFailed = true;
-    await ctx.h.load();
-    assert.equal(ctx.$("load-error").hidden, false);
-    assert.ok(ctx.$("load-error").textContent.includes("fixture evaluation state offline"));
-    for (const prefix of ["", "fp-", "pl-"]) {
-      const list = ctx.$(prefix + "rows");
-      assert.deepEqual([...list.querySelectorAll("[data-row]")].map((row) => Number(row.dataset.row)), [33]);
-      assert.equal(list.querySelector(".name").textContent, "shared updated");
-      assert.ok(list.textContent.includes("P99"));
-      assert.equal([...list.querySelectorAll(".tag")].some((tag) => tag.textContent === "降级"), false);
-      assert.deepEqual([...ctx.h.batchCredentials(prefix, new Set())].map((a) => Number(a.id)), [33]);
-    }
-    assert.deepEqual([...ctx.h.targetsFor(["11", "33"])].map((target) => target.account_id), [33]);
-    ctx.$("rows").querySelector(".toggle").click();
-    assert.ok(ctx.$("rows").querySelector(".answer-content").textContent.includes("retained Candy record"));
-    ctx.$("rows").querySelector("[data-candy-run]").click();
-    await tick();
-    for (const [prefix, run] of [["", ctx.h.runCandy], ["fp-", ctx.h.runFingerprint], ["pl-", ctx.h.runPelican]]) {
-      await run({ targets: ctx.h.targetsFor(ctx.h.batchCredentials(prefix, new Set()).map((a) => a.id)) });
-    }
-    assert.equal(starts.length, 4);
-    assert.ok(starts.every((body) => body.targets.length === 1 && body.targets[0].account_id === 33 && body.targets[0].group_id === 101));
-    assert.equal(ctx.$("load-error").hidden, false, "Starting a valid current account must not hide the record-fetch error");
-    stateFailed = false;
-    await ctx.h.load();
-    assert.equal(ctx.$("load-error").hidden, true);
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    const writes = [];
-    const firstSave = deferred();
-    let activeWrites = 0;
-    let maximumWrites = 0;
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.endsWith("/inspection/state")) return idle;
-      if (options.method === "PUT") {
-        activeWrites++;
-        maximumWrites = Math.max(maximumWrites, activeWrites);
-        writes.push(options.body);
-        if (writes.length === 1) await firstSave.promise;
-        activeWrites--;
-        return { ...options.body, ntfy_password: "", bark_url: "" };
-      }
-      if (url.includes("/settings/")) return { ...settings(), account_type: "oauth", account_plan: "Pro ALL", enabled_only: true };
-      return fixture.api(url);
-    });
-    await ctx.h.loadInspectionSettings();
-    assert.equal(ctx.$("inspection-save"), null);
-    assert.equal(ctx.$("inspection-results"), null);
-    assert.equal(ctx.$("inspection-settings").elements.namedItem("skip_free"), null);
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(fixture.data);
-    ctx.h.render();
-    assert.deepEqual([...ctx.h.batchCredentials("", new Set())].map((a) => Number(a.id)), [33]);
-    assert.equal(ctx.$("credential-plan").value, "Pro ALL", "A saved filter must survive a group with one Pro tier");
-    const before = fixture.calls.length;
-    await ctx.h.loadInspectionState();
-    assert.equal(fixture.calls.length, before, "Inspection state must not fetch another account/model catalog");
-    const topic = ctx.$("inspection-settings").elements.namedItem("ntfy_topic");
-    for (const value of ["a", "ab", "abc"]) {
-      topic.value = value;
-      topic.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    }
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    assert.equal(writes.length, 1, "Input changes must debounce without Submit");
-    assert.equal(ctx.$("inspection-save-status").textContent, "");
-    assert.equal(writes[0].group_id, 101);
-    assert.equal(writes[0].account_type, "oauth");
-    assert.equal(writes[0].account_plan, "Pro ALL");
-    assert.equal(writes[0].enabled_only, true);
-    topic.value = "newer";
-    topic.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    const pendingSave = ctx.h.saveInspectionSettings();
-    firstSave.resolve();
-    await pendingSave;
-    assert.equal(maximumWrites, 1, "Native settings writes must be serialized");
-    assert.equal(writes.length, 2);
-    assert.equal(writes[1].ntfy_topic, "newer");
-    assert.equal(ctx.h.dirty(), 0);
-    assert.equal(ctx.$("inspection-save-status").textContent, "");
-    assert.equal(ctx.$("candy-settings-status"), null);
-  } finally { ctx.close(); }
-
-  ctx = harness();
-  try {
-    let writes = 0;
-    let failing = true;
-    let lastBody;
-    const fixture = groupFixture();
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.endsWith("/inspection/state")) return idle;
-      if (options.method === "PUT") {
-        writes++;
-        lastBody = options.body;
-        if (failing) throw new Error("fixture database failure");
-        return { ...options.body };
-      }
-      if (url.includes("/settings/")) return { ...settings(), group_id: 999, account_type: "oauth", account_plan: "Free" };
-      return fixture.api(url);
-    });
-    await ctx.h.loadInspectionSettings();
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(emptyState());
-    ctx.h.render();
-    assert.equal(ctx.$("group").value, "999", "An absent saved group must not switch to a broader group");
-    assert.equal(ctx.$("credential-plan").value, "Free", "An empty inventory must not reset a saved subscription filter");
-    assert.equal(ctx.h.batchCredentials("", new Set()).length, 0);
-    const topic = ctx.$("inspection-settings").elements.namedItem("ntfy_topic");
-    topic.value = "retain-after-failure";
-    topic.dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    assert.equal(await ctx.h.saveInspectionSettings(), false);
-    assert.equal(ctx.$("inspection-save-status").textContent, "fixture database failure");
-    assert.equal(ctx.h.dirty(), 1);
-    assert.equal(topic.value, "retain-after-failure");
-    failing = false;
-    await ctx.h.saveInspectionSettings();
-    assert.equal(writes, 2);
-    assert.equal(lastBody.ntfy_topic, "retain-after-failure");
-    assert.equal(ctx.h.dirty(), 0);
-  } finally { ctx.close(); }
-  ctx = harness();
-  try {
-    const fixture = groupFixture();
-    fixture.accounts.push(
-      fixtureAccount(88, "shadow", [101], { type: "oauth", parent_plan_type: "pro" }),
-      fixtureAccount(91, "claude-key", [101], { platform: "anthropic", type: "apikey" }),
-      fixtureAccount(92, "gemini-key", [101], { platform: "gemini", type: "apikey" }),
-      fixtureAccount(93, "antigravity-key", [101], { platform: "antigravity", type: "apikey" }),
-      fixtureAccount(94, "deepseek-key", [101, 303], { platform: "deepseek", type: "apikey" }),
-    );
-    fixture.data.siwc = {
-      "33": [{ id: "siwc-33", model: "gpt-5.4", status: "available", time: "2026-10-17T12:00:00Z", duration_ms: 42,
-        input_tokens: 5, output_tokens: 1 }],
-      "88": [{ id: "siwc-88", model: "gpt-5.4", status: "restricted", time: "2026-10-17T12:01:00Z", duration_ms: 30, http_status: 403,
-        code: "subscription_sharing_user_not_eligible", error: "Your account is not eligible to use subscription sharing" }],
-    };
-    let savedSettings;
-    const submissions = [];
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.includes("/groups/all")) {
-        return [
-          { id: 101, name: "A", platform: "openai" },
-          { id: 202, name: "B", platform: "openai" },
-          { id: 303, name: "Composite Mix", platform: "composite" },
-          { id: 404, name: "DeepSeek Pool", platform: "deepseek" },
-        ];
-      }
-      if (url.includes("/settings/")) {
-        if (options.method === "PUT") { savedSettings = options.body; return savedSettings; }
-        return { ...settings(), account_type: "oauth", account_plan: "Pro ALL", test_type: "fingerprint",
-          include_patterns: ["*team*", "*@company.com"], exclude_patterns: ["*staging*"] };
-      }
-      return fixture.api(url);
-    });
-    ctx.h.setUpdate((_path, options) => submissions.push(options.body));
-    await ctx.h.loadInspectionSettings();
-    await ctx.h.refreshCatalog();
-    ctx.h.setCredentials(fixture.data);
-    ctx.h.fillCredentialTypes();
-    ctx.h.render();
-    assert.deepEqual([...ctx.$("group").options].map((option) => option.textContent), ["A", "B", "Composite Mix", "DeepSeek Pool"],
-      "All Sub2API groups including composite and deepseek must remain selectable");
-    assert.equal(ctx.$("inspection-status").parentElement, ctx.$("fp-credentials").querySelector(".credential-head"),
-      "Loaded fingerprint test_type must place #inspection-status in #fp-credentials");
-    assert.deepEqual([...ctx.h.batchCredentials("", new Set())].map((a) => Number(a.id)).sort((a, b) => a - b), [33, 88],
-      "Candy Pro ALL must include the shadow's native parent plan");
-    ctx.$("credential-plan").value = "Pro 200";
-    assert.deepEqual([...ctx.h.batchCredentials("", new Set())].map((a) => Number(a.id)).sort((a, b) => a - b), [33, 88],
-      "Candy's specific plan filter must include the same shadow account");
-    ctx.$("credential-plan").value = "all";
-    for (const [value, expected] of [["anthropic:apikey", [91]], ["gemini:apikey", [92]], ["antigravity:apikey", [93]], ["deepseek:apikey", [94]]]) {
-      ctx.$("credential-type").value = value;
-      ctx.h.render();
-      assert.deepEqual([...ctx.$("rows").querySelectorAll("[data-row]")].map((row) => Number(row.dataset.row)), expected, value);
-    }
-    assert.ok([...ctx.$("credential-type").options].some((o) => o.value === "deepseek:apikey" && o.textContent === "DeepSeek · API Key"));
-    const form = ctx.$("inspection-settings");
-    assert.equal(form.elements.namedItem("test_type").value, "fingerprint");
-    assert.equal(form.elements.namedItem("include_patterns").value, "*team*, *@company.com");
-    assert.equal(form.elements.namedItem("exclude_patterns").value, "*staging*");
-    form.elements.namedItem("include_patterns").value = "[unclosed";
-    ctx.h.validateInspectionFields();
-    assert.equal(form.elements.namedItem("include_patterns").validationMessage, "包含账户通配符语法无效");
-    form.elements.namedItem("include_patterns").value = "*prod*, *@example.com";
-    form.elements.namedItem("include_patterns").dispatchEvent(new ctx.w.Event("input", { bubbles: true }));
-    await ctx.h.saveInspectionSettings();
-    assert.equal(savedSettings.test_type, "fingerprint");
-    assert.deepEqual([...savedSettings.include_patterns], ["*prod*", "*@example.com"]);
-    assert.deepEqual([...savedSettings.exclude_patterns], ["*staging*"]);
-    assert.equal(ctx.$("tab-siwc").textContent, "SIWC");
-    ctx.h.setModels(["gpt-5.4", "gpt-6.1-sol"]);
-    ctx.h.fillModels();
-    choose(ctx, "siwc-model", "gpt-5.4");
-    const siwcRows = [...ctx.$("siwc-rows").querySelectorAll("[data-row]")].map((row) => Number(row.dataset.row)).sort((a, b) => a - b);
-    assert.deepEqual(siwcRows, [33, 88], "SIWC tab must only show OpenAI OAuth accounts");
-    assert.ok(ctx.h.siwcVerdict(fixture.data.siwc["33"][0]).includes("SIWC 可用"));
-    assert.ok(ctx.h.siwcVerdict(fixture.data.siwc["88"][0]).includes("订阅共享受限"));
-    ctx.h.showSIWCDetail(fixture.data.siwc["33"][0]);
-    assert.ok(ctx.$("siwc-detail-body").textContent.includes("SIWC 可用"));
-    ctx.h.showSIWCDetail(fixture.data.siwc["88"][0]);
-    assert.ok(ctx.$("siwc-detail-body").textContent.includes("subscription_sharing_user_not_eligible"));
-    await ctx.h.runSIWC({ targets: ctx.h.targetsFor(ctx.h.batchCredentials("siwc-", new Set()).map((a) => a.id)) });
-    assert.equal(submissions.at(-1).type, "siwc");
-    assert.equal(submissions.at(-1).model, "gpt-5.4");
-    assert.deepEqual([...submissions.at(-1).targets].map((target) => target.account_id).sort((a, b) => a - b), [33, 88]);
-  } finally { ctx.close(); }
-  {
-    const fixture = groupFixture();
-    const resetAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    fixture.accounts.find((a) => a.id === 33).rate_limit_reset_at = resetAt;
-    fixture.accounts.push(
-      fixtureAccount(88, "healthy OAuth", [101], { type: "oauth" }),
-      fixtureAccount(89, "disabled OAuth", [101], { type: "oauth", schedulable: false }),
-      fixtureAccount(90, "paused OAuth", [101], { type: "oauth", temp_unschedulable_until: resetAt }),
-      fixtureAccount(91, "error OAuth", [101], { type: "oauth", status: "error" }),
-      fixtureAccount(92, "overloaded OAuth", [101], { type: "oauth", overload_until: resetAt }),
-      fixtureAccount(93, "rate limited and paused", [101], { type: "oauth", rate_limit_reset_at: resetAt, temp_unschedulable_until: resetAt }),
-      fixtureAccount(94, "busy OAuth", [101], { type: "oauth" }),
-    );
-    fixture.data.active.push({ id: "busy-siwc", type: "siwc", target: { account_id: 94, group_id: 101 }, progress: { done: 0, total: 1 } });
-    ctx = harness({ auth_token: "fixture" }, { initializePage: true,
-      api: (url) => url.includes("/settings/") ? settings() : fixture.api(url) });
-    try {
-      await tick();
-      await tick();
-      choose(ctx, "siwc-model", "provider/raw");
-      ctx.$("tab-siwc").click();
-      const row = () => ctx.$("siwc-rows").querySelector('[data-row="33"]');
-      const rowSelect = () => row().querySelector('[data-siwc-select="33"]');
-      assert.ok(row().textContent.includes("限流中"), "SIWC retains the native rate-limit badge");
-      assert.equal(row().querySelector('[data-siwc-run="33"]').disabled, false,
-        "A native rate limit must not disable the SIWC row action");
-      assert.equal(rowSelect().disabled, false);
-      for (const id of [89, 90, 91, 92, 93]) {
-        assert.equal(ctx.$("siwc-rows").querySelector(`[data-siwc-run="${id}"]`).disabled, true,
-          "SIWC retains unrelated account restrictions: " + id);
-      }
-      for (const [prefix, type] of [["", "candy"], ["fp-", "fp"], ["pl-", "pl"]]) {
-        assert.equal(ctx.$(prefix + "rows").querySelector(`[data-${type}-run="33"]`).disabled, true,
-          "Other evaluations retain the rate-limit restriction: " + prefix);
-      }
-      const submissions = [];
-      ctx.h.setUpdate((url, options) => { assert.equal(url, "/start"); submissions.push(options.body); });
-      row().querySelector('[data-siwc-run="33"]').click();
-      assert.equal(submissions.at(-1).type, "siwc");
-      assert.deepEqual([...submissions.at(-1).targets].map((target) => target.account_id), [33]);
-      rowSelect().checked = true;
-      rowSelect().dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-      await ctx.h.load({ refresh: true });
-      assert.equal(rowSelect().checked, true, "Account refresh retains selected rate-limited SIWC targets");
-      ctx.$("siwc-run-batch").click();
-      assert.deepEqual([...submissions.at(-1).targets].map((target) => target.account_id), [33]);
-      rowSelect().checked = false;
-      rowSelect().dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-      assert.equal(ctx.$("siwc-select-all").disabled, false);
-      ctx.$("siwc-select-all").checked = true;
-      ctx.$("siwc-select-all").dispatchEvent(new ctx.w.Event("change", { bubbles: true }));
-      assert.equal(rowSelect().checked, true, "SIWC select-all includes the rate-limited account");
-      ctx.$("siwc-run-batch").click();
-      assert.deepEqual([...submissions.at(-1).targets].map((target) => target.account_id).sort((a, b) => a - b), [33, 88]);
-      assert.equal(fixture.accounts.find((a) => a.id === 33).rate_limit_reset_at, resetAt);
-    } finally { ctx.close(); }
-  }
-  ctx = harness();
-  try {
-    ctx.$("app").hidden = false;
-    const fixture = groupFixture();
-    const targetAccount = fixture.accounts.find((a) => a.id === 33);
-    targetAccount.priority = 99;
-    targetAccount.extra = { codex_eval_inspection_verdict: "degraded" };
-    let currentInspectionState = { ...idle };
-    let failStart = false;
-    ctx.h.setAPI(async (url, options = {}) => {
-      if (url.includes("/settings/")) return { ...settings(), adjust_priority: true };
-      if (url.endsWith("/inspection/state")) return currentInspectionState;
-      if (url.endsWith("/inspection/start") && options.method === "POST") {
-        if (failStart) throw new Error("inspection start conflict");
-        currentInspectionState = { ...idle, running: true, phase: "testing", started_at: "2026-10-17T12:00:00Z", done: 0, total: 1 };
-        return currentInspectionState;
-      }
-      return fixture.api(url);
-    });
-    await ctx.h.loadInspectionSettings();
-    await ctx.h.load({ refresh: true });
-    for (const prefix of ["", "fp-", "pl-"]) {
-      const tags = [...ctx.$(prefix + "rows").querySelectorAll('[data-row="33"] .tag')].map((tag) => tag.textContent);
-      assert.ok(tags.includes("P99"), "Degraded account must initially show P99 on tab " + prefix);
-      assert.ok(tags.includes("降级"), "Degraded account must initially show 降级 badge on tab " + prefix);
-    }
-    failStart = true;
-    ctx.$("inspection-start").click();
-    await tick();
-    await tick();
-    assert.equal(ctx.$("inspection-save-status").textContent, "inspection start conflict");
-    assert.equal(ctx.$("inspection-save-status").classList.contains("error"), true);
-    failStart = false;
-    ctx.$("inspection-start").click();
-    await tick();
-    await tick();
-    assert.equal(ctx.$("inspection-phase").textContent, "正在测试");
-    targetAccount.priority = 10;
-    targetAccount.extra = { codex_eval_inspection_verdict: "normal" };
-    fixture.data.candy["33"] = [{ run_id: "recovered-run:1", time: "2026-10-17T12:04:00Z", model: "saved/literal",
-      effort: "low", ok: true, answer: "21", duration_ms: 20, input_tokens: 10, output_tokens: 4 }];
-    currentInspectionState = { ...idle, running: false, phase: "completed", started_at: "2026-10-17T12:00:00Z",
-      finished_at: "2026-10-17T12:04:00Z", done: 1, total: 1,
-      results: [{ account_id: 33, account_name: "shared", priority: 99, target_priority: 10, tests: 3, outcome: "updated" }] };
-    await ctx.h.loadInspectionState();
-    for (const prefix of ["", "fp-", "pl-"]) {
-      const tags = [...ctx.$(prefix + "rows").querySelectorAll('[data-row="33"] .tag')].map((tag) => tag.textContent);
-      assert.ok(tags.includes("P10"), "Completed inspection must refresh account priority to P10 on tab " + prefix);
-      assert.equal(tags.includes("降级"), false, "Completed inspection must clear 降级 badge on tab " + prefix);
-    }
-    const callsAfterRecovery = fixture.calls.filter((url) => url.includes("/accounts?") || url.endsWith("/models")).length;
-    await ctx.h.loadInspectionState();
-    assert.equal(fixture.calls.filter((url) => url.includes("/accounts?") || url.endsWith("/models")).length, callsAfterRecovery,
-      "Subsequent idle loadInspectionState calls must not trigger extra /accounts or /models requests");
-  } finally { ctx.close(); }
-  console.log("Settings and account checks passed: autosave, native shared selection, manual actions, inventory failure protections, Candy history, multi-provider credentials, SIWC, and independent inspection controls.");
+  for (const check of [checkEntry, checkPreferences, checkFingerprint, checkSettings, checkSettingsFailure,
+    checkInspectionPoll, checkControls, checkInventory, checkParticipation, checkProviders, checkRateLimit]) await check();
+  console.log("Codex page checks passed.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

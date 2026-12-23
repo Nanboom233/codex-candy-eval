@@ -183,17 +183,17 @@ func TestCodexInspectionSettingsPriorityReadAndWrite(t *testing.T) {
 	for _, stored := range []string{"0", "-3"} {
 		t.Run(stored, func(t *testing.T) {
 			repo := &codexInspectionSettingsRepo{values: map[string]string{
-				codexInspectionSettingPrefix + "normal_priority":   stored,
-				codexInspectionSettingPrefix + "degraded_priority": "5",
-				codexInspectionSettingPrefix + "include_patterns":  "invalid old value",
-				codexInspectionSettingPrefix + "exclude_patterns":  `['unused']`,
+				"codex_eval_inspection_normal_priority":   stored,
+				"codex_eval_inspection_degraded_priority": "5",
+				"codex_eval_inspection_include_patterns":  "invalid old value",
+				"codex_eval_inspection_exclude_patterns":  `['unused']`,
 			}}
 			s := &SettingService{settingRepo: repo}
 			settings, err := s.GetCodexInspectionSettings(ctx)
 			if err != nil || settings.NormalPriority != 10 || settings.DegradedPriority != 5 || settings.Validate() == nil {
 				t.Fatalf("old priority did not load the new default: %+v %v", settings.Public(), err)
 			}
-			if repo.writes != 0 || repo.values[codexInspectionSettingPrefix+"normal_priority"] != stored {
+			if repo.writes != 0 || repo.values["codex_eval_inspection_normal_priority"] != stored {
 				t.Fatal("settings read wrote the database")
 			}
 			settings.NormalPriority = 0
@@ -204,7 +204,7 @@ func TestCodexInspectionSettingsPriorityReadAndWrite(t *testing.T) {
 			if _, err := s.UpdateCodexInspectionSettings(ctx, settings); err != nil {
 				t.Fatal(err)
 			}
-			if repo.writes != 1 || repo.values[codexInspectionSettingPrefix+"normal_priority"] != "1" {
+			if repo.writes != 1 || repo.values["codex_eval_inspection_normal_priority"] != "1" {
 				t.Fatal("valid explicit save did not write the selected priority")
 			}
 		})
