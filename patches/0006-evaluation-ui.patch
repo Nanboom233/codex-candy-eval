@@ -1,9 +1,9 @@
 diff --git a/backend/internal/codexeval/web.go b/backend/internal/codexeval/web.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..71fa4de327ad743755b6a15002a301dc83a54b45
+index 0000000000000000000000000000000000000000..b7e5ea4cdb0f9f6c3c98e9c2fc776e839dfb71ed
 --- /dev/null
 +++ b/backend/internal/codexeval/web.go
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,97 @@
 +package codexeval
 +
 +import (
@@ -14,7 +14,7 @@ index 0000000000000000000000000000000000000000..71fa4de327ad743755b6a15002a301dc
 +	"strings"
 +)
 +
-+const pluginVersion = "0.4.9"
++const pluginVersion = "0.4.10"
 +
 +//go:embed web/ui.html
 +var uiTemplate string
@@ -64,6 +64,9 @@ index 0000000000000000000000000000000000000000..71fa4de327ad743755b6a15002a301dc
 +//go:embed web/fingerprint.js
 +var fingerprintScript string
 +
++//go:embed web/audio.js
++var audioScript string
++
 +//go:embed web/pelican.js
 +var pelicanScript string
 +
@@ -90,6 +93,7 @@ index 0000000000000000000000000000000000000000..71fa4de327ad743755b6a15002a301dc
 +		"/*CANDY_SCRIPT*/", candyScript,
 +		"/*SIWC_SCRIPT*/", siwcScript,
 +		"/*FINGERPRINT_SCRIPT*/", fpScript,
++		"/*AUDIO_SCRIPT*/", audioScript,
 +		"/*PELICAN_SCRIPT*/", plScript,
 +		"/*INSPECTION_SCRIPT*/", inspectionScript,
 +		"/*APP_SCRIPT*/", appScript,
@@ -99,21 +103,22 @@ index 0000000000000000000000000000000000000000..71fa4de327ad743755b6a15002a301dc
 +func Page() []byte { return uiHTML }
 diff --git a/backend/internal/codexeval/web/app.js b/backend/internal/codexeval/web/app.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983bc6658eb
+index 0000000000000000000000000000000000000000..221aeebdb7c703d698848e289603e38e0bd5d675
 --- /dev/null
 +++ b/backend/internal/codexeval/web/app.js
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,557 @@
 +"use strict";
 +const BASE = "/api/v1/admin/codex-eval";
 +const DEFAULT_MODEL = "gpt-6.1-sol";
++const AUDIO_DEFAULT_MODEL = "gpt-6.3-astra";
 +const DEFAULT_EFFORT = "low";
 +const DEFAULT_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
 +const HIDDEN_MODEL = (id) => id.toLowerCase().includes("image");
-+const tabNames = ["candy", "fingerprint", "pelican", "siwc", "settings"];
++const tabNames = ["candy", "fingerprint", "audio", "pelican", "siwc", "settings"];
 +
 +let sessionBlocked = false;
 +let credentials = [];
-+let evaluationState = { active: [], candy: {}, fingerprint: {}, pelican: {}, siwc: {} };
++let evaluationState = { active: [], candy: {}, fingerprint: {}, audio: {}, pelican: {}, siwc: {} };
 +let pollTimer = 0;
 +let loadError = "";
 +let loadController = null;
@@ -167,13 +172,14 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +function fillModels() {
 +  const ids = [...new Set(catalogCache.models?.ids || [])].sort(compareModels);
 +  const probeModels = ids.filter((id) => !/[()]/.test(id));
-+  const fill = (id, options, saved) => {
++  const fill = (id, options, saved, fallback = DEFAULT_MODEL) => {
 +    const initial = !$(id).dataset.initialized;
-+    updateModelPicker(id, options, initial ? saved || DEFAULT_MODEL : undefined);
++    updateModelPicker(id, options, initial ? saved || fallback : undefined);
 +    $(id).dataset.initialized = "true";
 +  };
 +  fill("model", ids, candyPrefs().model);
 +  fill("fp-model", probeModels, stored(PREF_STORE + ".fingerprint")?.model);
++  fill("audio-model", ids, stored(PREF_STORE + ".audio")?.model, AUDIO_DEFAULT_MODEL);
 +  fill("pl-model", ids, stored(PREF_STORE + ".pelican")?.model);
 +  fill("siwc-model", probeModels, stored(PREF_STORE + ".siwc")?.model);
 +  updateModelPicker("inspection-model", ids);
@@ -242,7 +248,7 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +}
 +
 +function renderPageActions() {
-+  $("clear-all").disabled = pending || credentials.every((a) => !a.results.length && !a.fingerprints?.length && !a.pelicans?.length && !a.siwc?.length);
++  $("clear-all").disabled = pending || credentials.every((a) => !a.results.length && !a.fingerprints?.length && !a.audios?.length && !a.pelicans?.length && !a.siwc?.length);
 +  $("refresh").disabled = pending || refreshing;
 +  $("refresh").setAttribute("aria-busy", refreshing);
 +}
@@ -250,9 +256,10 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +function render() {
 +  renderPageActions();
 +  setNotice("storage-error", storageError);
-+  for (const prefix of ["", "fp-", "pl-", "siwc-"]) fillPlanFilter(prefix);
++  for (const prefix of ["", "fp-", "audio-", "pl-", "siwc-"]) fillPlanFilter(prefix);
 +  renderCandy();
 +  renderFingerprints();
++  renderAudio();
 +  renderPelican();
 +  renderSIWC();
 +}
@@ -272,12 +279,13 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +   autoInspectionEnabled: inspectionSwitching.has(id) ? inspectionSwitching.get(id) : account.extra?.codex_eval_inspection_enabled !== false,
 +   unavailable: restrictions.length > 0, restrictions,
 +   plan_type: account.credentials?.plan_type || account.parent_plan_type || "",
-+   results: data.candy?.[id] || [], fingerprints: data.fingerprint?.[id] || [],
++   results: data.candy?.[id] || [], fingerprints: data.fingerprint?.[id] || [], audios: data.audio?.[id] || [],
 +   pelicans: data.pelican?.[id] || [], siwc: data.siwc?.[id] || [], task,
 +   task_in_scope: task?.target.group_id === selectedGroup };
 +  if (task && a.task_in_scope) {
 +   if (task.type === "candy") a.running = task.progress;
 +   if (task.type === "fingerprint") a.fingerprint_running = { ...task.progress, phase: task.status === "cancelling" ? "cancelling" : task.progress.phase };
++   if (task.type === "audio") a.audio_running = { ...(task.progress || { done: 0, total: 1 }), phase: task.status === "cancelling" ? "cancelling" : task.progress?.phase };
 +   if (task.type === "pelican") a.pelican_running = true;
 +   if (task.type === "siwc") a.siwc_running = { ...(task.progress || { done: 0, total: 1 }), phase: task.status === "cancelling" ? "cancelling" : task.progress?.phase };
 +  }
@@ -310,10 +318,10 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +  const ids = new Set(credentials.map((a) => a.id));
 +  const answers = new Set(credentials.flatMap((a) => a.results.map((r) => answerKey(a.id, r))));
 +  const pages = new Set(credentials.flatMap((a) => a.pelicans.map((r) => pelicanKey(a.id, r.id))));
-+  for (const expanded of [candyExpanded, fpExpanded, plExpanded, siwcExpanded]) {
++  for (const expanded of [candyExpanded, fpExpanded, audioExpanded, plExpanded, siwcExpanded]) {
 +    for (const id of expanded) if (!ids.has(id)) expanded.delete(id);
 +  }
-+  for (const [prefix, selection] of [["", candySelected], ["fp-", fpSelected], ["pl-", plSelected], ["siwc-", siwcSelected]]) {
++  for (const [prefix, selection] of [["", candySelected], ["fp-", fpSelected], ["audio-", audioSelected], ["pl-", plSelected], ["siwc-", siwcSelected]]) {
 +    const usable = new Set(credentials.filter((a) => usableCredential(a, prefix)).map((a) => a.id));
 +    for (const id of selection) if (!usable.has(id)) selection.delete(id);
 +  }
@@ -397,14 +405,14 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +  sessionBlocked = true;
 +  resetCatalogCache();
 +  credentials = [];
-+  evaluationState = { active: [], candy: {}, fingerprint: {}, pelican: {}, siwc: {} };
++  evaluationState = { active: [], candy: {}, fingerprint: {}, audio: {}, pelican: {}, siwc: {} };
 +  inspectionState = { results: [] };
 +  inspectionStateLoaded = false;
 +  inspectionSettingsLoaded = false;
 +  inspectionDirtyFields.clear();
 +  inspectionField("ntfy_password").value = "";
 +  loadError = storageError = "";
-+  for (const collection of [candySelected, fpSelected, plSelected, siwcSelected, candyExpanded, fpExpanded, plExpanded, siwcExpanded, candyAnswersExpanded, pelicanPages]) collection.clear();
++  for (const collection of [candySelected, fpSelected, audioSelected, plSelected, siwcSelected, candyExpanded, fpExpanded, audioExpanded, plExpanded, siwcExpanded, candyAnswersExpanded, pelicanPages]) collection.clear();
 +  for (const id of notices.keys()) setNotice(id, "");
 +  hideTip();
 +  document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
@@ -428,7 +436,7 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +
 +function setMasked(masked) {
 +  document.body.classList.toggle("masked", masked);
-+  for (const id of ["mask", "fp-mask", "pl-mask", "siwc-mask"]) {
++  for (const id of ["mask", "fp-mask", "audio-mask", "pl-mask", "siwc-mask"]) {
 +    $(id).setAttribute("aria-pressed", masked);
 +    $(id).innerHTML = icon(masked ? "eye" : "eye-off");
 +    setLabel($(id), masked ? "取消脱敏" : "脱敏");
@@ -446,8 +454,8 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +  if (name === "settings" && loadSettings) loadInspectionSettings();
 +  store(PREF_STORE + ".tab", name);
 +}
-+const BUSY_TESTS = [["running", "糖果测试"], ["fingerprint_running", "指纹测试"], ["pelican_running", "鹈鹕测试"], ["siwc_running", "SIWC 检测"]];
-+const busyTest = (a) => a.task && !(a.task_in_scope ?? a.task.target.group_id === selectedGroup) ? ({ candy: "糖果测试", fingerprint: "指纹测试", pelican: "鹈鹕测试", siwc: "SIWC 检测" }[a.task.type] + "（其他分组）") : BUSY_TESTS.find(([field]) => a[field])?.[1] || "";
++const BUSY_TESTS = [["running", "糖果测试"], ["fingerprint_running", "指纹测试"], ["audio_running", "音频检测"], ["pelican_running", "鹈鹕测试"], ["siwc_running", "SIWC 检测"]];
++const busyTest = (a) => a.task && !(a.task_in_scope ?? a.task.target.group_id === selectedGroup) ? ({ candy: "糖果测试", fingerprint: "指纹测试", audio: "音频检测", pelican: "鹈鹕测试", siwc: "SIWC 检测" }[a.task.type] + "（其他分组）") : BUSY_TESTS.find(([field]) => a[field])?.[1] || "";
 +const credentialBusy = (a) => !!busyTest(a);
 +const usableCredential = (a, prefix = "") => !a.disabled && (!a.unavailable || (prefix === "siwc-" && !accountRestrictions(a, prefix).length));
 +const availableCredential = (a, prefix = "") => usableCredential(a, prefix) && !credentialBusy(a);
@@ -529,8 +537,9 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +
 +function bindCollectionActions({ type, scope, expanded, renderRows, run, showDetail }) {
 +  const rows = $(type + "-rows"), dialog = $(type + "-detail");
-+  $(type + "-detail-close").addEventListener("click", () => dialog.close());
-+  dialog.addEventListener("close", () => {
++  const closeBtn = $(type + "-detail-close");
++  if (closeBtn) closeBtn.addEventListener("click", () => dialog.close());
++  if (dialog) dialog.addEventListener("close", () => {
 +    rows.querySelector(`[data-${type}-detail="${CSS.escape(dialog.dataset.record)}"][data-${type}-credential="${CSS.escape(dialog.dataset.credential)}"]`)?.focus();
 +  });
 +  rows.addEventListener("click", (e) => {
@@ -553,6 +562,7 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +function initializeLayout() {
 +  $("candy-credentials").innerHTML = credentialCard("", "糖果测试", ["账户", "最近一次", "正确率", "最近 20 次"]);
 +  $("fp-credentials").innerHTML = credentialCard("fp-", "指纹测试", ["账户", "指纹结果", "测试模型", "测试时间"]);
++  $("audio-credentials").innerHTML = credentialCard("audio-", "音频检测", ["账户", "最近一次"]);
 +  $("pl-credentials").innerHTML = credentialCard("pl-", "鹈鹕测试", ["账户", "最近一次", "画面"]);
 +  $("siwc-credentials").innerHTML = credentialCard("siwc-", "SIWC 检测", ["账户", "最近一次", "测试模型", "检测时间"]);
 +  $("notifications").innerHTML = ["flash", "load-error", "catalog-error", "storage-error"].map((id) => `<div id="${id}" class="global-flash" role="alert" hidden><span class="notice-symbol" aria-hidden="true"></span><span class="notice-message"></span><button class="notice-close" type="button" aria-label="隐藏提示" data-tip>${icon("x")}</button></div>`).join("");
@@ -565,6 +575,7 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +initializeCopyButtons();
 +initializeCandy();
 +initializeFingerprint();
++initializeAudio();
 +initializePelican();
 +initializeSIWC();
 +initializeInspection();
@@ -596,9 +607,9 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +  setMasked(masked);
 +  store(MASK_STORE, masked);
 +});
-+for (const id of ["fp-mask", "pl-mask", "siwc-mask"]) $(id).addEventListener("click", () => $("mask").click());
++for (const id of ["fp-mask", "audio-mask", "pl-mask", "siwc-mask"]) $(id).addEventListener("click", () => $("mask").click());
 +
-+for (const [id, scope] of [["clear", "candy"], ["fp-clear", "fingerprint"], ["pl-clear", "pelican"], ["siwc-clear", "siwc"], ["clear-all", "all"]]) {
++for (const [id, scope] of [["clear", "candy"], ["fp-clear", "fingerprint"], ["audio-clear", "audio"], ["pl-clear", "pelican"], ["siwc-clear", "siwc"], ["clear-all", "all"]]) {
 +  $(id).addEventListener("click", () => {
 +    clearScope = scope;
 +    $("clear-title").textContent = `${$(id).getAttribute("aria-label")}？`;
@@ -622,7 +633,7 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 +}
 +switchTab(tabNames.includes(stored(PREF_STORE + ".tab")) ? stored(PREF_STORE + ".tab") : "candy", { loadSettings: false });
 +
-+for (const [prefix, type, selection, submit] of [["", "candy", candySelected, runCandy], ["fp-", "fp", fpSelected, runFingerprint], ["pl-", "pl", plSelected, runPelican], ["siwc-", "siwc", siwcSelected, runSIWC]]) {
++for (const [prefix, type, selection, submit] of [["", "candy", candySelected, runCandy], ["fp-", "fp", fpSelected, runFingerprint], ["audio-", "audio", audioSelected, runAudio], ["pl-", "pl", plSelected, runPelican], ["siwc-", "siwc", siwcSelected, runSIWC]]) {
 +  for (const filter of ["credential-type", "credential-plan", "enabled-only"]) $(prefix + filter).addEventListener("change", () => { selection.clear(); render(); });
 +  $(prefix + "toolbar").addEventListener("submit", (e) => {
 +    e.preventDefault();
@@ -649,10 +660,61 @@ index 0000000000000000000000000000000000000000..f20d7eb429e6e76875cd9c303085b983
 + selectedGroup = Number(select.value);
 + store(PREF_STORE + ".group", selectedGroup);
 + stopPolling(); resetCatalogCache(); credentials = [];
-+ for (const selection of [candySelected, fpSelected, plSelected, siwcSelected]) selection.clear();
++ for (const selection of [candySelected, fpSelected, audioSelected, plSelected, siwcSelected]) selection.clear();
 + syncGroupControls(); load({ refresh: true });
 +}));
 +localStorage.getItem("auth_token") ? start() : showLogin("请登录 Sub2API 管理面板，登录后刷新本页");
+diff --git a/backend/internal/codexeval/web/audio.js b/backend/internal/codexeval/web/audio.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e61c61da4fc41e2f5ad36879d506298b8aa9277
+--- /dev/null
++++ b/backend/internal/codexeval/web/audio.js
+@@ -0,0 +1,45 @@
++"use strict";
++
++const audioSelected = new Set();
++const audioExpanded = new Set();
++const AUDIO_STATUS = {
++  heard: ["ok", "听到音频"],
++  unsupported: ["bad", "不支持音频"],
++  unheard: ["err", "没听到"],
++  cancelled: ["skip", "测试已停止"],
++  failed: ["err", "出错"],
++  skipped: ["skip", "已跳过"],
++};
++const audioVerdict = (r) => statusPill(...(AUDIO_STATUS[r.status] || AUDIO_STATUS.failed));
++
++function renderAudioRow(a) {
++  const records = a.audios || [], last = records.at(-1), p = a.audio_running;
++  return credentialRow({
++    type: "audio", credential: a, selected: audioSelected.has(a.id), open: audioExpanded.has(a.id), selectable: runnable("audio-", a),
++    result: p ? collectionOutcome(p, p.total || 1, false) : latestResult(last, audioVerdict),
++    meta: "", tested: !!(last || p),
++    button: collectionButton("audio", a, p, "测试"),
++    history: () => [...records].reverse().map((r) => historyCard(r, audioVerdict(r)
++      + (r.answer ? `<span class="mono">${esc(r.answer)}</span>` : "")
++      + (r.error ? `<span class="detail-warning">${esc(r.error)}</span>` : ""))).join(""),
++  });
++}
++
++function renderAudio() {
++  renderSelection("audio-", audioSelected, "测试");
++  $("audio-clear").disabled = pending || !credentials.some((a) => a.audios?.length);
++  renderList("audio-", renderAudioRow);
++}
++
++function runAudio(body) {
++  if (!$("audio-toolbar").reportValidity()) return;
++  return update("/start", { method: "POST", body: { type: "audio", ...body, model: $("audio-model").value } }, "开始音频检测失败");
++}
++
++function initializeAudio() {
++  for (const event of ["input", "change"]) $("audio-model").addEventListener(event, () => {
++    store(PREF_STORE + ".audio", { model: $("audio-model").value });
++    renderAudio();
++  });
++  bindCollectionActions({ type: "audio", scope: "audio", expanded: audioExpanded, renderRows: renderAudio, run: runAudio });
++}
 diff --git a/backend/internal/codexeval/web/candy.js b/backend/internal/codexeval/web/candy.js
 new file mode 100644
 index 0000000000000000000000000000000000000000..e3da0b1b2fbdbf727eb90293d9294abbfb2a7173
@@ -776,7 +838,7 @@ index 0000000000000000000000000000000000000000..e3da0b1b2fbdbf727eb90293d9294abb
 +}
 diff --git a/backend/internal/codexeval/web/catalog.js b/backend/internal/codexeval/web/catalog.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..c0200ee29617ae1bd5a07b0e4511bc454d278ca8
+index 0000000000000000000000000000000000000000..b95849c7ed6b7c2b6d046a9dd8766038f4130e0f
 --- /dev/null
 +++ b/backend/internal/codexeval/web/catalog.js
 @@ -0,0 +1,130 @@
@@ -804,7 +866,7 @@ index 0000000000000000000000000000000000000000..c0200ee29617ae1bd5a07b0e4511bc45
 +function syncGroupControls() {
 +  const options = groups.map((g) => [String(g.id), g.name]);
 +  if (selectedGroup && !groups.some((g) => g.id === selectedGroup)) options.push([String(selectedGroup), `分组 ${selectedGroup}（不可用）`]);
-+  for (const prefix of ["", "fp-", "pl-", "siwc-"]) {
++  for (const prefix of ["", "fp-", "audio-", "pl-", "siwc-"]) {
 +    if ($(prefix + "group")) fillSelect(prefix + "group", options, String(selectedGroup), String(selectedGroup));
 +  }
 +}
@@ -912,7 +974,7 @@ index 0000000000000000000000000000000000000000..c0200ee29617ae1bd5a07b0e4511bc45
 +}
 diff --git a/backend/internal/codexeval/web/components.js b/backend/internal/codexeval/web/components.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..afefdc03ab6f27f08526ad0108403c8f3642a242
+index 0000000000000000000000000000000000000000..370a05e6059252b99c64a96abaf2732b6ce766e8
 --- /dev/null
 +++ b/backend/internal/codexeval/web/components.js
 @@ -0,0 +1,347 @@
@@ -982,7 +1044,7 @@ index 0000000000000000000000000000000000000000..afefdc03ab6f27f08526ad0108403c8f
 +  picker.input.hidden = !picker.custom;
 +}
 +function initializeModelPickers() {
-+  for (const id of ["model", "fp-model", "pl-model", "siwc-model", "inspection-model"]) {
++  for (const id of ["model", "fp-model", "audio-model", "pl-model", "siwc-model", "inspection-model"]) {
 +    const input = $(id), select = $(id + "-select");
 +    const picker = { input, select, models: [], custom: false };
 +    modelPickers.set(id, picker);
@@ -1265,10 +1327,10 @@ index 0000000000000000000000000000000000000000..afefdc03ab6f27f08526ad0108403c8f
 +}
 diff --git a/backend/internal/codexeval/web/credentials.js b/backend/internal/codexeval/web/credentials.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..27c45f9246945679e8bcdc558f463cd737c60d94
+index 0000000000000000000000000000000000000000..e967e4a2250b1eaa86906595b74022daed80dc14
 --- /dev/null
 +++ b/backend/internal/codexeval/web/credentials.js
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,84 @@
 +"use strict";
 +const PLATFORM_LABELS = {
 +  openai: "OpenAI",
@@ -1304,6 +1366,7 @@ index 0000000000000000000000000000000000000000..27c45f9246945679e8bcdc558f463cd7
 +  return `${PLATFORM_LABELS[platform] || platform} · ${AUTH_TYPE_LABELS[type] || type}`;
 +}
 +function matchesCredentialType(a, selected, prefix = "") {
++  if (prefix === "audio-" && accountPlatform(a) !== "openai") return false;
 +  if (prefix === "siwc-") return accountPlatform(a) === "openai" && a.type === "oauth";
 +  if (!selected || selected === "all") return true;
 +  if (selected.includes(":")) return credentialType(a) === selected;
@@ -1330,7 +1393,7 @@ index 0000000000000000000000000000000000000000..27c45f9246945679e8bcdc558f463cd7
 +function fillCredentialTypes() {
 +  const types = new Map(credentials.map((a) => [credentialType(a), credentialTypeLabel(a)]));
 +  const options = [["all", "全部账户"], ...[...types].sort(([a], [b]) => a.localeCompare(b))];
-+  for (const prefix of ["", "fp-", "pl-", "siwc-"]) {
++  for (const prefix of ["", "fp-", "audio-", "pl-", "siwc-"]) {
 +    const select = $(prefix + "credential-type");
 +    if (!select) continue;
 +    if (prefix === "siwc-") {
@@ -1339,6 +1402,12 @@ index 0000000000000000000000000000000000000000..27c45f9246945679e8bcdc558f463cd7
 +      continue;
 +    }
 +    const selected = select.value;
++    if (prefix === "audio-") {
++      const available = new Set(credentials.filter((a) => matchesCredentialType(a, "all", prefix)).map(credentialType));
++      const values = [["all", "全部 OpenAI 账户"], ...options.filter(([value]) => available.has(value))];
++      fillSelect(prefix + "credential-type", values, selected, "all");
++      continue;
++    }
 +    const values = [...options];
 +    if (selected && selected !== "all" && !values.some(([value]) => value === selected)) {
 +      values.push([selected, credentialTypeLabel(selected)]);
@@ -1441,7 +1510,7 @@ index 0000000000000000000000000000000000000000..cde8a623bd5b68c6e1e2174da48fd6ab
 +}
 diff --git a/backend/internal/codexeval/web/inspection.js b/backend/internal/codexeval/web/inspection.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..957eb8730cef9b48a3f335f11453f32501bf37f4
+index 0000000000000000000000000000000000000000..696946535110e32c105ca64cb5694db81d7242cc
 --- /dev/null
 +++ b/backend/internal/codexeval/web/inspection.js
 @@ -0,0 +1,554 @@
@@ -1481,7 +1550,7 @@ index 0000000000000000000000000000000000000000..957eb8730cef9b48a3f335f11453f325
 +      syncGroupControls();
 +      if (changed && accountListReady) {
 +        stopPolling(); resetCatalogCache(); credentials = [];
-+        for (const selection of [candySelected, fpSelected, plSelected, siwcSelected]) selection.clear();
++        for (const selection of [candySelected, fpSelected, audioSelected, plSelected, siwcSelected]) selection.clear();
 +        load({ refresh: true });
 +      }
 +    } else if (name === "account_type" || name === "account_plan") {
@@ -2193,7 +2262,7 @@ index 0000000000000000000000000000000000000000..82b9a084135986dbf290c191bb5bceb1
 +}
 diff --git a/backend/internal/codexeval/web/style.css b/backend/internal/codexeval/web/style.css
 new file mode 100644
-index 0000000000000000000000000000000000000000..054bbdd51dee5e892465f325d0463be60afdc183
+index 0000000000000000000000000000000000000000..7df1546b879d58e0e8b87c21c0137fd194fabf33
 --- /dev/null
 +++ b/backend/internal/codexeval/web/style.css
 @@ -0,0 +1,470 @@
@@ -2202,7 +2271,7 @@ index 0000000000000000000000000000000000000000..054bbdd51dee5e892465f325d0463be6
 +  /* Content stays within CPAMP's 1280px .container width so wide screens don't spread the list apart. */
 +  --page-width: 1280px;
 +  --list-padding: 22px; --list-gap: 16px; --list-checkbox: 22px; --credential-indent: 20px; --switch-width: 32px; --action-width: 88px;
-+  --credential-track: minmax(0, 300px); --result-track: minmax(0, 280px); --marks-width: 208px;
++  --credential-track: minmax(0, 1fr); --result-track: minmax(0, 1fr); --marks-width: 208px;
 +}
 +
 +/* Base */
@@ -2397,6 +2466,7 @@ index 0000000000000000000000000000000000000000..054bbdd51dee5e892465f325d0463be6
 +#fingerprint-panel { --toolbar-columns: minmax(120px, 180px) 200px 84px minmax(0, 1fr); --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) minmax(104px, 160px) 84px var(--switch-width) var(--action-width); }
 +#pelican-panel { --toolbar-columns: minmax(120px, 180px) 200px 120px 120px minmax(138px, 1fr); --preview-scale: .15; --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) calc(800px * var(--preview-scale)) var(--switch-width) var(--action-width); }
 +#siwc-panel { --toolbar-columns: minmax(120px, 180px) 200px minmax(0, 1fr); --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) minmax(104px, 160px) 84px var(--switch-width) var(--action-width); }
++#audio-panel { --toolbar-columns: minmax(120px, 180px) 200px minmax(0, 1fr); --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) var(--switch-width) var(--action-width); }
 +#pelican-panel .latest-top { flex-wrap: wrap; }
 +#pelican-panel .latest-top > .metric:not(.model-meta) { flex: none; }
 +#settings-panel { --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) 56px var(--marks-width) var(--switch-width) var(--action-width); }
@@ -2499,7 +2569,7 @@ index 0000000000000000000000000000000000000000..054bbdd51dee5e892465f325d0463be6
 +.markdown eqn { display: block; }
 +
 +/* Collection results and history */
-+.collection-progress { width: 100%; height: 8px; margin-top: 7px; accent-color: var(--accent); }
++.collection-progress { display: block; width: 100%; max-width: 220px; height: 8px; margin-top: 7px; accent-color: var(--accent); }
 +.outcome { display: flex; align-items: center; gap: 12px; min-width: 0; }
 +.outcome-icon {
 +  --size: var(--outcome-size, 38px); display: inline-flex; align-items: center; justify-content: center; width: var(--size); height: var(--size); flex: none;
@@ -2615,7 +2685,7 @@ index 0000000000000000000000000000000000000000..054bbdd51dee5e892465f325d0463be6
 +}
 +@media (max-width: 900px) {
 +  #pl-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-+  #pl-toolbar > .btn { min-width: 0; width: 100%; }
++  #pl-toolbar > .btn { grid-column: 1 / -1; min-width: 0; width: 100%; }
 +}
 +@media (max-width: 768px) {
 +  :root { --list-padding: 16px; }
@@ -2646,7 +2716,7 @@ index 0000000000000000000000000000000000000000..054bbdd51dee5e892465f325d0463be6
 +  .rate b { font-size: 14px; } .rate small { display: inline; }
 +
 +  .toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-+  .toolbar > .btn { min-width: 0; width: 100%; }
++  .toolbar > .btn { grid-column: 1 / -1; min-width: 0; width: 100%; }
 +  .history-panel { grid-template-columns: var(--list-checkbox) minmax(0, 1fr); padding-block: 0 16px; }
 +  .record-meta { gap: 4px 12px; }
 +  .record-meta > :is(.result-meta, .metrics) { display: contents; }
@@ -2657,7 +2727,6 @@ index 0000000000000000000000000000000000000000..054bbdd51dee5e892465f325d0463be6
 +  .answer-toggle { justify-self: end; }
 +  .answer-content { grid-column: 1 / -1; }
 +  .result-dialog { --dialog-padding: 16px; }
-+  #fp-toolbar > .btn { grid-column: 1 / -1; }
 +  .fingerprint-summary { grid-template-columns: 1fr 1fr; }
 +  .fingerprint-summary > div:first-child { grid-column: 1 / -1; }
 +  .fingerprint-rank { grid-template-columns: 18px minmax(0, 1fr) 58px; gap: 8px; padding-inline: 6px; }
@@ -2727,10 +2796,10 @@ index 0000000000000000000000000000000000000000..b1851c008366a4258365fa89128857af
 +}
 diff --git a/backend/internal/codexeval/web/ui.html b/backend/internal/codexeval/web/ui.html
 new file mode 100644
-index 0000000000000000000000000000000000000000..143ba9d5b3cd41fd42aa85a9eb8ae246cae5b2c2
+index 0000000000000000000000000000000000000000..518a1ad47554cd18b52eb064f159cfeef51bd55b
 --- /dev/null
 +++ b/backend/internal/codexeval/web/ui.html
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,223 @@
 +<!doctype html>
 +<html lang="zh-CN">
 +<!--FINGERPRINT_LICENSE-->
@@ -2753,6 +2822,7 @@ index 0000000000000000000000000000000000000000..143ba9d5b3cd41fd42aa85a9eb8ae246
 +        <div class="tabs" role="tablist" aria-label="测试类型">
 +          <button id="tab-candy" class="tab" role="tab" aria-selected="true" aria-controls="candy-panel" type="button">糖果</button>
 +          <button id="tab-fingerprint" class="tab" role="tab" aria-selected="false" aria-controls="fingerprint-panel" tabindex="-1" type="button">指纹</button>
++          <button id="tab-audio" class="tab" role="tab" aria-selected="false" aria-controls="audio-panel" tabindex="-1" type="button">音频检测</button>
 +          <button id="tab-pelican" class="tab" role="tab" aria-selected="false" aria-controls="pelican-panel" tabindex="-1" type="button">鹈鹕</button>
 +          <button id="tab-siwc" class="tab" role="tab" aria-selected="false" aria-controls="siwc-panel" tabindex="-1" type="button">SIWC</button>
 +          <button id="tab-settings" class="tab" role="tab" aria-selected="false" aria-controls="settings-panel" tabindex="-1" type="button">设置</button>
@@ -2800,6 +2870,18 @@ index 0000000000000000000000000000000000000000..143ba9d5b3cd41fd42aa85a9eb8ae246
 +          <button id="fp-run-batch" class="btn" type="submit" disabled>测试全部</button>
 +        </form>
 +        <section id="fp-credentials" class="card"></section>
++      </section>
++      <section id="audio-panel" role="tabpanel" aria-labelledby="tab-audio" hidden>
++        <div class="panel-intro">
++          <p>向所选模型发送一段长短不一的蜂鸣，检查实际响应的模型能否听到。GPT 模型中只有 <span class="mono">gpt-6.3-astra</span> 支持音频输入。</p>
++        </div>
++        <form id="audio-toolbar" class="card toolbar">
++          <label class="field"><span class="field-label">分组</span><span class="native-select"><select id="audio-group" data-group-select></select></span></label>
++          <div class="field"><label class="field-label" for="audio-model-select">模型</label><span class="native-select"><select id="audio-model-select"></select></span><input id="audio-model" maxlength="200" required aria-label="自定义模型" hidden></div>
++          <button id="audio-run-batch" class="btn" type="submit" disabled>测试全部</button>
++        </form>
++        <div class="legend"><span>每个账户 1 次请求，插件不重试。</span></div>
++        <section id="audio-credentials" class="card"></section>
 +      </section>
 +      <section id="pelican-panel" role="tabpanel" aria-labelledby="tab-pelican" hidden>
 +        <div class="panel-intro">
@@ -2935,6 +3017,7 @@ index 0000000000000000000000000000000000000000..143ba9d5b3cd41fd42aa85a9eb8ae246
 +  <script>/*CANDY_SCRIPT*/</script>
 +  <script>/*SIWC_SCRIPT*/</script>
 +  <script>/*FINGERPRINT_SCRIPT*/</script>
++  <script>/*AUDIO_SCRIPT*/</script>
 +  <script>/*PELICAN_SCRIPT*/</script>
 +  <script>/*INSPECTION_SCRIPT*/</script>
 +  <script>/*APP_SCRIPT*/</script>

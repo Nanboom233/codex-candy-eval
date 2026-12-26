@@ -20,11 +20,11 @@ const settings = () => ({ enabled: false, group_id: 101, account_type: "all", ac
   ntfy_server: "https://ntfy.sh", ntfy_topic: "", ntfy_username: "", ntfy_password: "", bark_url: "",
   ntfy_password_configured: true, bark_url_configured: false });
 const idle = { phase: "idle", enabled: false, running: false, results: [] };
-const emptyState = () => ({ active: [], candy: {}, fingerprint: {}, pelican: {}, siwc: {} });
+const emptyState = () => ({ active: [], candy: {}, fingerprint: {}, audio: {}, pelican: {}, siwc: {} });
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 function harness(fixture, preferences = {}) {
-  const dom = new JSDOM(read("ui.html"), { url: "http://127.0.0.1:60198/codex-eval", runScripts: "outside-only" });
+  const dom = new JSDOM(read("ui.html").replace("<!--PLUGIN_VERSION-->", "0.4.10"), { url: "http://127.0.0.1:60198/codex-eval", runScripts: "outside-only" });
   const w = dom.window;
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.CSS = { escape: (value) => String(value).replace(/[^a-zA-Z0-9_-]/g, (c) => "\\" + c) };
@@ -65,7 +65,7 @@ function harness(fixture, preferences = {}) {
   for (const [key, value] of Object.entries(preferences)) w.localStorage.setItem(key, value);
   w.eval([read("vendor/markdown-it.min.js"), read("vendor/markdown-it-cjk-friendly.min.js"),
     read("vendor/texmath.js"), read("vendor/temml.min.js"), read("storage.js"), read("credentials.js"), read("components.js"), read("catalog.js"),
-    read("candy.js"), read("fingerprint.js"),
+    read("candy.js"), read("fingerprint.js"), read("audio.js"),
     read("pelican.js").replace("/*PELICAN_VARIANTS*/[]", JSON.stringify(variants)),
     read("siwc.js"), read("inspection.js"), read("app.js")].join("\n"));
   const $ = (id) => w.document.getElementById(id);
@@ -177,7 +177,10 @@ async function checkEntry() {
     assert.ok(f.requests.some((r) => r.url.endsWith("/groups/all")));
     catalog.resolve(f.groups);
     await tick();
-    for (const [prefix, tab] of [["", "candy"], ["fp-", "fingerprint"], ["pl-", "pelican"], ["siwc-", "siwc"]]) {
+    const tabs = [...$("app").querySelectorAll('[role="tab"]')];
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ["糖果", "指纹", "音频检测", "鹈鹕", "SIWC", "设置"]);
+    for (const tab of tabs) assert.equal($(tab.getAttribute("aria-controls")).getAttribute("aria-labelledby"), tab.id);
+    for (const [prefix, tab] of [["", "candy"], ["fp-", "fingerprint"], ["audio-", "audio"], ["pl-", "pelican"], ["siwc-", "siwc"]]) {
       await click("tab-" + tab);
       assert.equal($(tab + "-panel").hidden, false);
       assert.deepEqual([...$(prefix + "group").options].map((o) => o.textContent), ["A", "B"]);
@@ -212,7 +215,7 @@ async function checkPreferences() {
     assert.equal(copied, variants[1].prompt);
     assert.equal($("model-select").value, "saved/literal");
     const values = [["runs", "7"], ["fp-concurrency", "3"], ["effort", "high"], ["pl-effort", "max"]];
-    for (const id of ["model", "fp-model", "pl-model", "siwc-model"]) {
+    for (const id of ["model", "fp-model", "audio-model", "pl-model", "siwc-model"]) {
       choose(ctx, id, "provider/raw");
       assert.equal($(id).value, "provider/raw");
       const select = $(id + "-select");
@@ -287,6 +290,140 @@ async function checkFingerprint() {
       if (tone === "warn") assert.ok(body.querySelector(".detail-note").textContent);
     }
   }, { "sub2api-codex-eval.prefs.tab": JSON.stringify("modeltrace") });
+}
+
+async function checkAudio() {
+  const f = groupFixture();
+  f.models.push("gpt-6.3-astra", "alias(high)");
+  f.accounts.push(fixtureAccount(12, "relay", [101], { type: "upstream" }),
+    fixtureAccount(13, "other key", [101], { platform: "anthropic" }),
+    fixtureAccount(15, "OpenAI setup", [101], { type: "setup-token" }),
+    fixtureAccount(16, "other setup", [101], { platform: "anthropic", type: "setup-token" }),
+    fixtureAccount(14, "other OAuth", [101], { platform: "gemini", type: "oauth" }));
+  const serve = f.api;
+  f.api = (url, options) => {
+    if (url.endsWith("/clear-history")) {
+      if (options.body.scope === "audio") f.data.audio = {};
+      return { cleared: true };
+    }
+    if (url.endsWith("/cancel")) {
+      f.data.active.find((a) => a.id === options.body.run_id).status = "cancelling";
+      return { cancelled: true };
+    }
+    return serve(url, options);
+  };
+  await page(f, async (ctx) => {
+    const { $, w, click, row, ids, edit } = ctx;
+    const footer = w.document.querySelector(".page-footer");
+    assert.deepEqual([...footer.querySelectorAll("a")].map((a) => a.textContent), ["CPA Codex Candy Eval", "MIT", "LGPL-3.0"]);
+    assert.ok(footer.lastElementChild.textContent.endsWith("版本 v0.4.10"));
+    $("tab-fingerprint").dispatchEvent(new w.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    assert.equal(w.document.activeElement, $("tab-audio"));
+    assert.equal($("tab-audio").getAttribute("aria-selected"), "true");
+    assert.ok(!$("audio-panel").hidden && $("fingerprint-panel").hidden);
+    const intro = $("audio-panel").querySelector(".panel-intro p");
+    assert.equal(intro.textContent, "向所选模型发送一段长短不一的蜂鸣，检查实际响应的模型能否听到。GPT 模型中只有 gpt-6.3-astra 支持音频输入。");
+    assert.equal(intro.querySelector("span.mono").textContent, "gpt-6.3-astra");
+    assert.equal($("audio-credentials").querySelector(".list-head").children.length, 5);
+    assert.equal($("audio-detail"), null);
+    assert.equal($("audio-model-select").value, "gpt-6.3-astra");
+    for (const id of ["model", "fp-model", "pl-model", "siwc-model"]) assert.equal($(id).value, "gpt-6.1-sol");
+    assert.deepEqual(ids("audio-"), [11, 12, 15, 33]);
+    const types = $("audio-credential-type");
+    assert.deepEqual([...types.options].map((o) => o.value), ["all", "openai:apikey", "openai:oauth", "openai:setup-token", "openai:upstream"]);
+    assert.equal(types.options[0].textContent, "全部 OpenAI 账户");
+    assert.ok(!$("audio-plan-filter").hidden && $("audio-credential-plan").options.length > 1);
+    edit(types, "openai:setup-token", "change");
+    assert.deepEqual(ids("audio-"), [15]);
+    edit(types, "openai:apikey", "change");
+    assert.deepEqual(ids("audio-"), [11]);
+    assert.ok($("audio-plan-filter").hidden);
+    assert.ok($("audio-clear").disabled && $("clear-all").disabled);
+    const item = () => row("audio-", 11);
+    item().querySelector("[data-audio-run]").click();
+    await tick();
+    assert.deepEqual(f.starts, [{ type: "audio", model: "gpt-6.3-astra", targets: [{ group_id: 101, account_id: 11 }] }]);
+    edit(types, "all", "change");
+    choose(ctx, "audio-model", "alias(high)");
+    assert.equal(JSON.parse(w.localStorage.getItem("sub2api-codex-eval.prefs.audio")).model, "alias(high)");
+    row("audio-", 12).querySelector("[data-audio-select]").click();
+    await click("audio-run-batch");
+    assert.deepEqual(f.starts[1], { type: "audio", model: "alias(high)", targets: [{ group_id: 101, account_id: 12 }] });
+    await click("audio-mask");
+    assert.ok(w.document.body.classList.contains("masked"));
+    for (const prefix of ["", "fp-", "audio-", "pl-", "siwc-"]) assert.equal($(prefix + "mask").getAttribute("aria-pressed"), "true");
+    await click("mask");
+    assert.equal($("audio-mask").getAttribute("aria-pressed"), "false");
+
+    const results = [
+      ["heard", "ok", "听到音频", { answer: "LSLLSL" }],
+      ["unsupported", "bad", "不支持音频", {}],
+      ["unheard", "err", "没听到", { answer: "<NO_AUDIO>" }],
+      ["cancelled", "skip", "测试已停止", { error: "cancelled" }],
+      ["skipped", "skip", "已跳过", {}],
+      ["failed", "err", "出错", { error: "<failure>" }],
+    ];
+    f.data.audio["11"] = results.map(([status, , , fields]) => ({ status, model: "alias(high)", time: "2026-10-17T12:00:00Z", ...fields }));
+    await click("refresh");
+    assert.ok(!$("audio-clear").disabled && !$("clear-all").disabled);
+    assert.equal(item().querySelector(".latest .verdict.err").textContent, "出错");
+    assert.equal(item().querySelectorAll(".model-meta").length, 1);
+    item().querySelector(".toggle").click();
+    assert.equal(item().querySelector(".toggle").getAttribute("aria-expanded"), "true");
+    const cards = [...$("audio-rows").querySelectorAll(".history-card-body")].reverse();
+    assert.equal(cards.length, results.length);
+    for (const [i, [, tone, verdict, fields]] of results.entries()) {
+      assert.equal(cards[i].querySelector(".verdict." + tone).textContent, verdict);
+      assert.equal(cards[i].querySelector("span.mono")?.textContent, fields.answer);
+      assert.equal(cards[i].querySelector("span.detail-warning")?.textContent, fields.error);
+    }
+    item().click();
+    assert.equal(item().querySelector(".toggle").getAttribute("aria-expanded"), "false");
+    await click("audio-clear");
+    $("confirm-clear").returnValue = "confirm";
+    $("confirm-clear").close();
+    await tick();
+    assert.deepEqual(f.requests.find((r) => r.url.endsWith("/clear-history")).body, { scope: "audio" });
+    assert.ok($("audio-clear").disabled && $("clear-all").disabled);
+
+    f.data.active.push({ id: "busy-audio", type: "audio", status: "running", target: { account_id: 33, group_id: 101 }, progress: null });
+    await click("refresh");
+    const shared = () => row("audio-", 33);
+    const progress = shared().querySelector("progress");
+    assert.deepEqual([progress.value, progress.max], [0, 1]);
+    assert.ok(shared().querySelector("[data-audio-select]").disabled);
+    assert.ok(row("fp-", 33).querySelector("[data-fp-run]").disabled);
+    edit(types, "openai:oauth", "change");
+    assert.ok($("audio-run-batch").disabled);
+    shared().querySelector("[data-audio-cancel]").click();
+    await tick();
+    assert.deepEqual(f.requests.find((r) => r.url.endsWith("/cancel")).body, { run_id: "busy-audio" });
+    assert.ok(shared().querySelector("[data-audio-cancel]").disabled);
+    edit($("audio-group"), "202", "change");
+    await tick();
+    const blocked = shared().querySelector("[data-audio-run]");
+    assert.ok(blocked.disabled && blocked.dataset.tip.includes("音频检测（其他分组）"));
+  }, { "sub2api-codex-eval.prefs": "{}" });
+}
+
+async function checkGroupSelections() {
+  const f = groupFixture();
+  await page(f, async ({ $, row, edit, click }) => {
+    const tabs = [["", "candy"], ["fp-", "fp"], ["audio-", "audio"], ["pl-", "pl"], ["siwc-", "siwc"]];
+    const selections = () => tabs.map(([prefix, type]) => row(prefix, 33).querySelector("[data-" + type + "-select]"));
+    for (const control of selections()) control.click();
+    assert.ok(selections().every((control) => control.checked));
+    f.settings.group_id = 202;
+    await click("tab-settings");
+    assert.equal($("audio-group").value, "202");
+    assert.ok(selections().every((control) => !control.checked));
+    for (const control of selections()) control.click();
+    assert.ok(selections().every((control) => control.checked));
+    edit($("audio-group"), "101", "change");
+    await tick();
+    assert.ok(selections().every((control) => !control.checked));
+    for (const [prefix] of tabs) assert.equal($(prefix + "group").value, "101");
+  });
 }
 
 async function checkSettings() {
@@ -710,10 +847,14 @@ async function checkParticipation() {
     const before = f.calls.filter((url) => url.includes("/accounts?")).length;
     await click("tab-settings");
     assert.equal(f.calls.filter((url) => url.includes("/accounts?")).length, before);
+    row("audio-", 33).querySelector("[data-audio-select]").click();
+    assert.ok($("audio-select-all").indeterminate);
     f.api = async () => { throw Object.assign(new Error("session"), { status: 401 }); };
     await click("refresh");
     assert.ok($("app").hidden && !$("login").hidden);
     assert.equal($("rows").querySelectorAll("[data-row]").length, 0);
+    assert.equal($("audio-rows").querySelectorAll("[data-row]").length, 0);
+    assert.ok($("audio-select-all").disabled && !$("audio-select-all").indeterminate);
     const total = f.requests.length;
     await advance(20000);
     assert.equal(f.requests.length, total);
@@ -812,7 +953,7 @@ async function checkRateLimit() {
 }
 
 (async () => {
-  for (const check of [checkEntry, checkPreferences, checkFingerprint, checkSettings, checkSettingsFailure,
+  for (const check of [checkEntry, checkPreferences, checkFingerprint, checkAudio, checkGroupSelections, checkSettings, checkSettingsFailure,
     checkInspectionPoll, checkControls, checkInventory, checkParticipation, checkProviders, checkRateLimit]) await check();
   console.log("Codex page checks passed.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

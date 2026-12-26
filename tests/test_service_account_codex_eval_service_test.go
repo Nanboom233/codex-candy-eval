@@ -89,6 +89,57 @@ func TestCodexEvalNativeSender(t *testing.T) {
 	}
 }
 
+func TestCodexEvalAudioRouting(t *testing.T) {
+	const audio = `{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}`
+	body := []byte(`{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"developer","content":"context"},
+		{"role":"user","content":[{"type":"input_text","text":"listen"},` + audio + `]}]}`)
+	for _, tc := range []struct {
+		name, platform, accountType, baseURL string
+		chat, blocked                        bool
+	}{
+		{"OAuth", PlatformOpenAI, AccountTypeOAuth, "", false, false},
+		{"OAuth relay", PlatformOpenAI, AccountTypeOAuth, "https://relay.example.com", false, false},
+		{"official", PlatformOpenAI, AccountTypeAPIKey, "https://api.openai.com", false, false},
+		{"relay", PlatformOpenAI, AccountTypeAPIKey, "https://relay.example.com/v1", false, false},
+		{"upstream", PlatformOpenAI, AccountTypeUpstream, "https://relay.example.com", false, false},
+		{"Chat Completions", PlatformOpenAI, AccountTypeAPIKey, "https://relay.example.com", true, true},
+		{"Anthropic", PlatformAnthropic, AccountTypeAPIKey, "", false, true},
+		{"Antigravity", PlatformAntigravity, AccountTypeAPIKey, "https://relay.example.com", false, true},
+		{"Gemini", PlatformGemini, AccountTypeAPIKey, "", false, true},
+		{"DeepSeek", PlatformDeepseek, AccountTypeAPIKey, "https://relay.example.com", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{
+				ID: 17, Platform: tc.platform, Type: tc.accountType, Concurrency: 1,
+				Credentials: map[string]any{"api_key": "fixture", "base_url": tc.baseURL, "access_token": "fixture"},
+				Extra:       map[string]any{"openai_responses_supported": !tc.chat},
+			}
+			repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{accountsByID: map[int64]*Account{17: account}}}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(200, "")}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+			headers := http.Header{"X-Openai-Internal-Codex-Responses-Lite": {"true"}}
+			resp, err := svc.SendCodexEvaluation(t.Context(), 17, body, headers)
+			if tc.blocked {
+				require.ErrorIs(t, err, errAudioOnlyOpenAIResponses)
+				require.Nil(t, resp)
+				require.Empty(t, upstream.requests)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Len(t, upstream.requests, 1)
+			req := upstream.requests[0]
+			require.True(t, strings.HasSuffix(req.URL.Path, "/responses"))
+			sent, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.JSONEq(t, audio, gjson.GetBytes(sent, "input.1.content.1").Raw)
+		})
+	}
+	normalized, err := normalizeDeepSeekResponsesRequestBody(&Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, body)
+	require.NoError(t, err)
+	require.Equal(t, body, normalized)
+}
+
 type codexErrorBody struct{}
 
 func (codexErrorBody) Read([]byte) (int, error) { return 0, errors.New("fixture body read") }
@@ -342,7 +393,7 @@ func TestCodexEvalMultiProviderSendersAndSIWC(t *testing.T) {
 
 	t.Run("siwc-probe-oauth-and-siwc-token", func(t *testing.T) {
 		siwcBody := []byte(`{"model":"gpt-5","store":false,"stream":true,"input":[{"role":"user","content":"Reply with OK."}]}`)
-		siwcHeaders := http.Header{"User-Agent": []string{"cpa-siwc-check/0.4.9"}}
+		siwcHeaders := http.Header{"User-Agent": []string{"cpa-siwc-check/0.4.10"}}
 
 		oauthAccount := &Account{
 			ID: 51, Name: "codex-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
@@ -379,7 +430,7 @@ func TestCodexEvalMultiProviderSendersAndSIWC(t *testing.T) {
 		require.Len(t, upstream2.requests, 1)
 		require.Equal(t, "https://api.openai.com/v1/responses", upstream2.requests[0].URL.String())
 		require.Equal(t, "Bearer siwc-token-xyz", upstream2.requests[0].Header.Get("Authorization"))
-		require.Equal(t, "cpa-siwc-check/0.4.9", upstream2.requests[0].Header.Get("User-Agent"))
+		require.Equal(t, "cpa-siwc-check/0.4.10", upstream2.requests[0].Header.Get("User-Agent"))
 		boundPayload, err := io.ReadAll(upstream2.requests[0].Body)
 		require.NoError(t, err)
 		require.Equal(t, "gpt-5", gjson.GetBytes(boundPayload, "model").String())
@@ -555,25 +606,28 @@ func TestCodexEvalOfficialVsRelayHeadersAndSIWCStateGate(t *testing.T) {
 		"include":["reasoning.encrypted_content"],
 		"prompt_cache_key":"01a152e2-654d-7e50-8c11-f55f17d42b98",
 		"text":{"verbosity":"low"},
-		"reasoning":{"effort":"low","context":"all_turns"},
-		"client_metadata":{"thread_id":"01a152e2-654d-7e50-8c11-f55f17d42b98","turn_id":"turn-1","x-codex-turn-metadata":"{\"history_initialization\":\"new\"}"},
+		"reasoning":{"effort":"low","summary":"auto","context":"all_turns"},
+		"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"},
+		"client_metadata":{"originator":"codex-tui","thread_id":"01a152e2-654d-7e50-8c11-f55f17d42b98","turn_id":"turn-1","x-codex-turn-metadata":"{\"history_initialization\":\"new\",\"workspace_kind\":\"projectless\"}"},
 		"input":[
 			{"type":"additional_tools","id":"at_1","role":"developer","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object"}}]},
 			{"type":"message","id":"msg_1","role":"developer","content":[{"type":"input_text","text":"base instructions"}],"internal_chat_message_metadata_passthrough":{"turn_id":"","create_time":0,"content_item_kinds":["model.base_instructions"]}},
 			{"type":"message","id":"msg_2","role":"developer","content":[{"type":"input_text","text":"Challenge instruction."},{"type":"input_text","text":"context"}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1","create_time":1,"content_item_kinds":["generic.developer_instructions","model.context"]}},
-			{"type":"message","id":"msg_3","role":"user","content":[{"type":"input_text","text":"Solve 21."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1","create_time":1,"content_item_kinds":["user.text"]}}
+			{"type":"message","id":"msg_3","role":"user","content":[{"type":"input_text","text":"Explain input_audio."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1","create_time":1,"content_item_kinds":["user.text"],"content_item_metadata":[{"provenance":{"type":"user"}}]}}
 		]
 	}`)
 	callerHeaders := http.Header{
 		"Accept":                                 {"text/event-stream"},
 		"Content-Type":                           {"application/json"},
 		"Originator":                             {"codex-tui"},
-		"User-Agent":                             {"codex-tui/0.163.0 (Debian 13.0.0; x86_64) xterm-ghostty (codex-tui; 0.163.0)"},
+		"User-Agent":                             {"codex-tui/0.180.0 (Debian 13.0.0; x86_64) xterm-ghostty (codex-tui; 0.180.0)"},
 		"Session-Id":                             {"01a152e2-654d-7e50-8c11-f55f17d42b98"},
 		"Thread-Id":                              {"01a152e2-654d-7e50-8c11-f55f17d42b98"},
 		"X-Client-Request-Id":                    {"01a152e2-654d-7e50-8c11-f55f17d42b98"},
 		"X-Codex-Window-Id":                      {"01a152e2-654d-7e50-8c11-f55f17d42b98:0"},
-		"X-Codex-Turn-Metadata":                  {`{"history_initialization":"new"}`},
+		"X-Codex-Turn-Metadata":                  {`{"history_initialization":"new","workspace_kind":"projectless"}`},
+		"X-Codex-Exclude":                        {"tools,usage.attribution"},
+		"X-Codex-Exclude-Stream-Fields":          {"delta.sequence_number,reasoning.added.encrypted_content"},
 		"X-Codex-Beta-Features":                  {"remote_compaction_v2"},
 		"X-Openai-Internal-Codex-Responses-Lite": {"true"},
 	}
@@ -645,19 +699,24 @@ func TestCodexEvalOfficialVsRelayHeadersAndSIWCStateGate(t *testing.T) {
 				require.Equal(t, []string{tc.wantOverrideHeader}, req.Header["x-custom"])
 			}
 			if tc.wantOfficial {
-				for _, forbidden := range []string{"Originator", "Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite", "OpenAI-Beta", "Version"} {
+				for _, forbidden := range []string{"Originator", "Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite", "X-Codex-Exclude", "X-Codex-Exclude-Stream-Fields", "OpenAI-Beta", "Version"} {
 					require.Empty(t, req.Header.Get(forbidden), "unexpected Codex header %s", forbidden)
 				}
 			} else {
 				require.Equal(t, "codex-tui", req.Header.Get("Originator"))
 				require.Equal(t, "01a152e2-654d-7e50-8c11-f55f17d42b98", req.Header.Get("Session-Id"))
+				require.Equal(t, "tools,usage.attribution", req.Header.Get("X-Codex-Exclude"))
+				require.Equal(t, "delta.sequence_number,reasoning.added.encrypted_content", req.Header.Get("X-Codex-Exclude-Stream-Fields"))
 			}
 			if !tc.chat {
 				require.Equal(t, "additional_tools", gjson.GetBytes(sent, "input.0.type").String())
 				require.Equal(t, "Challenge instruction.", gjson.GetBytes(sent, "input.2.content.0.text").String())
 				require.Equal(t, "generic.developer_instructions", gjson.GetBytes(sent, "input.2.internal_chat_message_metadata_passthrough.content_item_kinds.0").String())
 				require.Equal(t, "turn-1", gjson.GetBytes(sent, "client_metadata.turn_id").String())
+				require.Equal(t, "sequential_cutoff", gjson.GetBytes(sent, "stream_options.reasoning_summary_delivery").String())
+				require.Equal(t, "user", gjson.GetBytes(sent, "input.3.internal_chat_message_metadata_passthrough.content_item_metadata.0.provenance.type").String())
 			} else {
+				require.Contains(t, string(sent), "input_audio")
 				require.Contains(t, string(sent), "Challenge instruction.")
 				require.Contains(t, string(sent), "exec_command")
 			}
@@ -725,7 +784,7 @@ func TestCodexEvalOfficialVsRelayHeadersAndSIWCStateGate(t *testing.T) {
 		limitBody := `{"error":{"type":"usage_limit_reached","message":"quota hit","resets_in_seconds":60,"plan_type":"plus"}}`
 		authBody := `{"error":{"message":"invalid credential"}}`
 		siwcPayload := []byte(`{"model":"gpt-5","store":false,"stream":true,"input":[{"role":"user","content":"Reply with OK."}]}`)
-		siwcHeaders := http.Header{"User-Agent": {"cpa-siwc-check/0.4.9"}}
+		siwcHeaders := http.Header{"User-Agent": {"cpa-siwc-check/0.4.10"}}
 
 		// 1. Official and relay OpenAI accounts mutate parent state on 401 and 429, without broad recovery on 200.
 		for _, baseURL := range []string{"https://api.openai.com", "https://relay.example.com/v1"} {

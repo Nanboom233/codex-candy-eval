@@ -1,3 +1,106 @@
+diff --git a/backend/internal/codexeval/audio.go b/backend/internal/codexeval/audio.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4635d3d0e806aaa2efc266f1b12613927662d674
+--- /dev/null
++++ b/backend/internal/codexeval/audio.go
+@@ -0,0 +1,97 @@
++package codexeval
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/binary"
++	"fmt"
++	"math"
++	"strings"
++	"time"
++)
++
++const (
++	audioTones       = "LSLLSL"
++	audioPrompt      = "不使用任何外部工具。音频里依次有几声长短不一的蜂鸣，按顺序用 L 表示长音、S 表示短音，只输出这串字母。没有收到音频时只输出 NO_AUDIO。"
++	audioUnsupported = "Audio input is not supported by this model"
++)
++
++// audioClip is a base64 WAV of audioTones, 8 kHz 16-bit mono.
++var audioClip = func() string {
++	const rate = 8000
++	var samples []int16
++	silence := func(ms int) { samples = append(samples, make([]int16, rate*ms/1000)...) }
++	silence(300)
++	for _, tone := range audioTones {
++		n := rate * 150 / 1000
++		if tone == 'L' {
++			n *= 4
++		}
++		for i := range n {
++			// Fading in and out over 10 ms avoids clicks.
++			volume := min(1, float64(i)/80, float64(n-i)/80)
++			samples = append(samples, int16(12000*volume*math.Sin(2*math.Pi*880*float64(i)/rate)))
++		}
++		silence(300)
++	}
++	silence(300)
++	size := uint32(2 * len(samples))
++	var wav bytes.Buffer
++	for _, field := range []any{
++		[]byte("RIFF"), 36 + size, []byte("WAVEfmt "), uint32(16), uint16(1), uint16(1),
++		uint32(rate), uint32(2 * rate), uint16(2), uint16(16), []byte("data"), size, samples,
++	} {
++		_ = binary.Write(&wav, binary.LittleEndian, field)
++	}
++	return base64.StdEncoding.EncodeToString(wav.Bytes())
++}()
++
++type audioRecord struct {
++	recordMeta
++	Answer string `json:"answer,omitempty"`
++}
++
++func runAudio(auth credential, model string) {
++	r := evaluateAudio(auth, model)
++	mu.Lock()
++	defer mu.Unlock()
++	audioResults[auth.ID] = appendRecent(audioResults[auth.ID], r)
++	_ = saveStateLocked()
++}
++
++// A retry could reach a different model. Send the audio only once.
++func evaluateAudio(auth credential, model string) audioRecord {
++	started := time.Now()
++	r := audioRecord{recordMeta: recordMeta{
++		Info: auth.info(), ID: fmt.Sprint(started.UnixNano()), Time: started.UTC(),
++		Model: model, Status: "failed",
++	}}
++	body, headers := codexTurn("sub2api-account:"+auth.ID, model, "", "",
++		textPart("user.text", userProvenance, audioPrompt),
++		codexPart{Kind: "user.audio", Provenance: userProvenance,
++			codexContent: codexContent{Type: "input_audio", AudioURL: "data:audio/wav;base64," + audioClip}},
++	)
++	requestCtx, cancel := withModelTimeout(auth.ctx, challengeTimeout)
++	defer cancel()
++	res, _, err := executeModel(requestCtx, auth, model, body, headers)
++	r.DurationMS = time.Since(started).Milliseconds()
++	r.InputTokens, r.OutputTokens, r.ReasoningTokens = res.InputTokens, res.OutputTokens, res.ReasoningTokens
++	switch {
++	case auth.ctx.Err() != nil:
++		r.Status, r.Error = "cancelled", "检测已取消"
++	case err != nil && strings.Contains(err.Error(), audioUnsupported):
++		r.Status = "unsupported"
++	case err != nil:
++		r.Error = truncate(err.Error(), 500)
++	default:
++		answer := strings.TrimSpace(res.Answer)
++		r.Answer = truncate(answer, 500)
++		// A model can hear the tones but miscount them.
++		if answer != "" && strings.Trim(answer, "LS") == "" {
++			r.Status = "heard"
++		} else {
++			r.Status = "unheard"
++		}
++	}
++	return r
++}
 diff --git a/backend/internal/codexeval/candy.go b/backend/internal/codexeval/candy.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..de32ffbd731c888eb9330d8ba5a725fb85dd142d
@@ -110,16 +213,14 @@ index 0000000000000000000000000000000000000000..de32ffbd731c888eb9330d8ba5a725fb
 +}
 diff --git a/backend/internal/codexeval/codex.go b/backend/internal/codexeval/codex.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e0fbceb16
+index 0000000000000000000000000000000000000000..bf4ca9ebb33bbe7d69dfd29bea51db5ad160d3cf
 --- /dev/null
 +++ b/backend/internal/codexeval/codex.go
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,236 @@
 +package codexeval
 +
 +import (
-+	"bytes"
 +	"crypto/rand"
-+	"crypto/sha1"
 +	"crypto/sha256"
 +	_ "embed"
 +	"encoding/binary"
@@ -129,11 +230,11 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +	"time"
 +)
 +
-+// A Codex turn is the first request of a new codex-tui 0.163.0 thread on Responses Lite.
-+// data/codex_context.json holds that client's tools, base instructions and turn context, taken
-+// from a request captured on Linux with the machine's paths replaced by /home/user/workspace.
++// A Codex turn is the first request of a new codex-tui 0.180.0 thread on Responses Lite.
++// data/codex_context.json contains the tools and instructions from a Linux gpt-6.3-astra request.
++// The context uses /home/user/workspace instead of the original paths.
 +const (
-+	codexUserAgent   = "codex-tui/0.163.0 (Debian 13.0.0; x86_64) xterm-ghostty (codex-tui; 0.163.0)"
++	codexUserAgent   = "codex-tui/0.180.0 (Debian 13.0.0; x86_64) xterm-ghostty (codex-tui; 0.180.0)"
 +	codexEnvironment = `<environment_context>
 +  <cwd>/home/user/workspace</cwd>
 +  <shell>bash</shell>
@@ -143,32 +244,34 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +</environment_context>`
 +)
 +
-+// codexText is one text part of a context message, labeled with the kind Codex reports for it.
-+type codexText struct {
-+	Kind string `json:"kind"`
-+	Text string `json:"text"`
++// codexPart is one content part of a message with the kind and provenance Codex reports for it.
++type codexPart struct {
++	Kind       string          `json:"kind"`
++	Provenance json.RawMessage `json:"provenance"`
++	codexContent
++}
++
++var (
++	harnessProvenance     = json.RawMessage(`{"type":"harness","hook":false}`)
++	instructionProvenance = json.RawMessage(`{"type":"developer_instructions","from_additional_requirements":false}`)
++	userProvenance        = json.RawMessage(`{"type":"user"}`)
++)
++
++func textPart(kind string, provenance json.RawMessage, text string) codexPart {
++	return codexPart{kind, provenance, codexContent{Type: "input_text", Text: text}}
 +}
 +
 +//go:embed data/codex_context.json
 +var codexContextJSON []byte
 +
 +var codexContext = mustDecode[struct {
-+	Tools            json.RawMessage `json:"tools"`
-+	BaseInstructions string          `json:"base_instructions"`
-+	Messages         []struct {
++	Tools json.RawMessage `json:"tools"`
++	// Messages starts with the base instructions, which the turn context follows.
++	Messages []struct {
 +		Role    string      `json:"role"`
-+		Content []codexText `json:"content"`
++		Content []codexPart `json:"content"`
 +	} `json:"messages"`
 +}](codexContextJSON)
-+
-+// codexTools is the tools list as Codex sends it; the tools item ID hashes these exact bytes.
-+var codexTools = func() []byte {
-+	var tools bytes.Buffer
-+	if err := json.Compact(&tools, codexContext.Tools); err != nil {
-+		panic(err)
-+	}
-+	return tools.Bytes()
-+}()
 +
 +type codexItem struct {
 +	Type     string             `json:"type"`
@@ -180,18 +283,25 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +}
 +
 +type codexContent struct {
-+	Type string `json:"type"`
-+	Text string `json:"text"`
++	Type     string `json:"type"`
++	Text     string `json:"text,omitempty"`
++	AudioURL string `json:"audio_url,omitempty"`
 +}
 +
 +type codexItemMetadata struct {
-+	TurnID           string   `json:"turn_id,omitempty"`
-+	CreateTime       float64  `json:"create_time,omitempty"`
-+	ContentItemKinds []string `json:"content_item_kinds"`
++	TurnID              string              `json:"turn_id"`
++	CreateTime          float64             `json:"create_time"`
++	ContentItemKinds    []string            `json:"content_item_kinds"`
++	ContentItemMetadata []codexPartMetadata `json:"content_item_metadata"`
++}
++
++type codexPartMetadata struct {
++	Provenance json.RawMessage `json:"provenance"`
 +}
 +
 +type codexReasoning struct {
 +	Effort  string `json:"effort,omitempty"`
++	Summary string `json:"summary"`
 +	Context string `json:"context"`
 +}
 +
@@ -203,6 +313,7 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +	TurnMetadata   string `json:"x-codex-turn-metadata"`
 +	InstallationID string `json:"x-codex-installation-id"`
 +	SessionID      string `json:"session_id"`
++	Originator     string `json:"originator"`
 +}
 +
 +type codexRequest struct {
@@ -213,6 +324,7 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +	ParallelToolCalls bool                `json:"parallel_tool_calls"`
 +	Reasoning         codexReasoning      `json:"reasoning"`
 +	Store             bool                `json:"store"`
++	StreamOptions     map[string]string   `json:"stream_options"`
 +	Include           []string            `json:"include"`
 +	PromptCacheKey    string              `json:"prompt_cache_key"`
 +	Text              map[string]string   `json:"text"`
@@ -242,15 +354,13 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +	AnalyticsEnabled           bool   `json:"analytics_enabled"`
 +	Model                      string `json:"model"`
 +	ReasoningEffort            string `json:"reasoning_effort,omitempty"`
++	WorkspaceKind              string `json:"workspace_kind"`
 +}
 +
-+// codexTurn returns the request and headers of a new Codex thread whose first user message is prompt.
-+// An empty effort leaves the reasoning effort unspecified. Non-empty instructions
-+// are sent as Codex sends its developer_instructions setting: first in the first context message.
-+func codexTurn(authID, model, effort, instructions, prompt string) (codexRequest, http.Header) {
++// codexTurn starts a new thread. Developer instructions come first in the message after the base instructions.
++func codexTurn(authID, model, effort, instructions string, user ...codexPart) (codexRequest, http.Header) {
 +	now := time.Now()
-+	thread, turnID := uuidV7(), uuidV7().String()
-+	threadID := thread.String()
++	threadID, turnID := uuidV7().String(), uuidV7().String()
 +	windowID := threadID + ":0"
 +	// Each credential acts as its own Codex installation, stable across restarts.
 +	installation := sha256.Sum256([]byte("codex-installation:" + authID))
@@ -261,28 +371,30 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +		HistoryInitialization: "new", RootTurnID: turnID, ThreadSource: "user", TurnTrigger: "user",
 +		Sandbox: "seccomp", SandboxMode: "workspace-write", AutoReviewEnabled: true, NodeReplAutoReviewRequired: true,
 +		TurnStartedAtUnixMS: now.UnixMilli(), AnalyticsEnabled: true, Model: model, ReasoningEffort: effort,
++		WorkspaceKind: "projectless",
 +	})
 +	created := float64(now.UnixMicro()) / 1e6
-+	input := codexPrefix(thread)
++	input := []codexItem{{Type: "additional_tools", ID: "at_" + uuidV7().String(), Role: "developer", Tools: codexContext.Tools}}
 +	for i, message := range codexContext.Messages {
 +		parts := message.Content
-+		if i == 0 && instructions != "" {
-+			parts = append([]codexText{{"generic.developer_instructions", instructions}}, parts...)
++		if i == 1 && instructions != "" {
++			parts = append([]codexPart{textPart("generic.developer_instructions", instructionProvenance, instructions)}, parts...)
 +		}
-+		input = append(input, codexMessage("msg_"+uuidV7().String(), message.Role, turnID, created, parts...))
++		input = append(input, codexMessage(message.Role, turnID, created, parts...))
 +	}
 +	input = append(input,
-+		codexMessage("msg_"+uuidV7().String(), "user", turnID, created,
-+			codexText{"environments.environment_context", fmt.Sprintf(codexEnvironment, now.UTC().Format(time.DateOnly))}),
-+		codexMessage("msg_"+uuidV7().String(), "user", turnID, created, codexText{"user.text", prompt}),
++		codexMessage("user", turnID, created,
++			textPart("environments.environment_context", harnessProvenance, fmt.Sprintf(codexEnvironment, now.UTC().Format(time.DateOnly)))),
++		codexMessage("user", turnID, created, user...),
 +	)
 +	request := codexRequest{
-+		Model: model, Input: input, ToolChoice: "auto", Reasoning: codexReasoning{effort, "all_turns"},
-+		Stream: true, Include: []string{"reasoning.encrypted_content"}, PromptCacheKey: threadID,
++		Model: model, Input: input, ToolChoice: "auto", Reasoning: codexReasoning{effort, "auto", "all_turns"},
++		Stream: true, StreamOptions: map[string]string{"reasoning_summary_delivery": "sequential_cutoff"},
++		Include: []string{"reasoning.encrypted_content"}, PromptCacheKey: threadID,
 +		Text: map[string]string{"verbosity": "low"},
 +		ClientMetadata: codexClientMetadata{
 +			ThreadID: threadID, WindowID: windowID, TurnID: turnID, RootTurnID: turnID,
-+			TurnMetadata: string(metadata), InstallationID: installationID, SessionID: threadID,
++			TurnMetadata: string(metadata), InstallationID: installationID, SessionID: threadID, Originator: "codex-tui",
 +		},
 +	}
 +	headers := http.Header{
@@ -296,47 +408,31 @@ index 0000000000000000000000000000000000000000..e335ce8dc79c4e8fa8033a59049cd48e
 +		"X-Codex-Window-Id":                      {windowID},
 +		"X-Codex-Turn-Metadata":                  {string(metadata)},
 +		"X-Codex-Beta-Features":                  {"remote_compaction_v2"},
++		"X-Codex-Exclude":                        {"tools,usage.attribution"},
++		"X-Codex-Exclude-Stream-Fields":          {"delta.sequence_number,reasoning.added.encrypted_content"},
 +		"X-Openai-Internal-Codex-Responses-Lite": {"true"},
 +	}
 +	return request, headers
 +}
 +
-+// codexPrefix builds the tools and base instructions items Codex puts first in every request, with
-+// IDs hashed from the thread ID and their content.
-+func codexPrefix(thread uuid) []codexItem {
-+	space := uuidV5(uuidOID, []byte(thread.String()))
-+	instructions := codexContext.BaseInstructions
-+	return []codexItem{
-+		{Type: "additional_tools", ID: "at_" + uuidV5(space, codexTools).String(), Role: "developer", Tools: codexTools},
-+		codexMessage("msg_"+uuidV5(space, []byte(instructions)).String(), "developer", "", 0, codexText{"model.base_instructions", instructions}),
-+	}
-+}
-+
-+func codexMessage(id, role, turnID string, created float64, parts ...codexText) codexItem {
++func codexMessage(role, turnID string, created float64, parts ...codexPart) codexItem {
 +	metadata := &codexItemMetadata{TurnID: turnID, CreateTime: created}
-+	item := codexItem{Type: "message", ID: id, Role: role, Metadata: metadata}
++	item := codexItem{Type: "message", ID: "msg_" + uuidV7().String(), Role: role, Metadata: metadata}
 +	for _, part := range parts {
-+		item.Content = append(item.Content, codexContent{"input_text", part.Text})
++		item.Content = append(item.Content, part.codexContent)
 +		metadata.ContentItemKinds = append(metadata.ContentItemKinds, part.Kind)
++		metadata.ContentItemMetadata = append(metadata.ContentItemMetadata, codexPartMetadata{part.Provenance})
 +	}
 +	return item
 +}
 +
 +type uuid [16]byte
 +
-+// uuidOID is the RFC 9562 name space for ISO OIDs.
-+var uuidOID = uuid{0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
-+
 +func newUUID(b []byte, version byte) (id uuid) {
 +	copy(id[:], b)
 +	id[6] = id[6]&0x0f | version<<4
 +	id[8] = id[8]&0x3f | 0x80
 +	return id
-+}
-+
-+func uuidV5(space uuid, name []byte) uuid {
-+	sum := sha1.Sum(append(space[:], name...))
-+	return newUUID(sum[:], 5)
 +}
 +
 +func uuidV7() uuid {
@@ -2598,7 +2694,7 @@ index 0000000000000000000000000000000000000000..eab24255a82c78d72c9b5820910b1ce5
 +}
 diff --git a/backend/internal/codexeval/model.go b/backend/internal/codexeval/model.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..6fb4dab0097df4fde866b023afe7069ff46a39a2
+index 0000000000000000000000000000000000000000..8099c768787419af0be9c6ddd2733eee03958531
 --- /dev/null
 +++ b/backend/internal/codexeval/model.go
 @@ -0,0 +1,310 @@
@@ -2650,7 +2746,7 @@ index 0000000000000000000000000000000000000000..6fb4dab0097df4fde866b023afe7069f
 +
 +// askCodex reuses one turn and sums observed usage across its attempts.
 +func askCodex(ctx context.Context, auth credential, model, effort, instructions, prompt string, limit time.Duration, accept func(string) error, beforeSend func() error) (out modelResponse, attempts int, err error) {
-+	body, headers := codexTurn("sub2api-account:"+auth.ID, model, effort, instructions, prompt)
++	body, headers := codexTurn("sub2api-account:"+auth.ID, model, effort, instructions, textPart("user.text", userProvenance, prompt))
 +	for delay := retryDelay; ; delay *= 2 {
 +		if err = ctx.Err(); err != nil {
 +			return
@@ -3047,10 +3143,10 @@ index 0000000000000000000000000000000000000000..d8cf10fe646bdd79216e0693b04fb430
 +}
 diff --git a/backend/internal/codexeval/runtime.go b/backend/internal/codexeval/runtime.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed5a12bcf0737f551a8bd51365b8cb7dcaeefc7a
+index 0000000000000000000000000000000000000000..03d38c9dd9dcfdf76555b0b11285822741b5d66e
 --- /dev/null
 +++ b/backend/internal/codexeval/runtime.go
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,319 @@
 +package codexeval
 +
 +import (
@@ -3105,12 +3201,13 @@ index 0000000000000000000000000000000000000000..ed5a12bcf0737f551a8bd51365b8cb7d
 +type Resolver func(context.Context, int64) (string, error)
 +
 +var (
-+	mu       sync.Mutex
-+	stopping bool
-+	runWG    sync.WaitGroup
-+	sender   Sender
-+	resolve  Resolver
-+	active   = map[string]*run{}
++	mu           sync.Mutex
++	stopping     bool
++	runWG        sync.WaitGroup
++	sender       Sender
++	resolve      Resolver
++	active       = map[string]*run{}
++	audioResults = map[string][]audioRecord{}
 +)
 +
 +type run struct {
@@ -3164,7 +3261,7 @@ index 0000000000000000000000000000000000000000..ed5a12bcf0737f551a8bd51365b8cb7d
 +	if req.Type == "siwc" && req.Model == "" {
 +		req.Model = "gpt-6.1-sol"
 +	}
-+	if !validModelName(req.Model, req.Type == "candy" || req.Type == "pelican") {
++	if !validModelName(req.Model, req.Type == "candy" || req.Type == "pelican" || req.Type == "audio") {
 +		return summary, fmt.Errorf("请选择有效模型")
 +	}
 +	if len(req.Targets) == 0 {
@@ -3190,6 +3287,7 @@ index 0000000000000000000000000000000000000000..ed5a12bcf0737f551a8bd51365b8cb7d
 +		if req.Concurrency < 1 || req.Concurrency > fingerprintMaxConcurrency {
 +			return summary, fmt.Errorf("每账户并发须为 1–%d", fingerprintMaxConcurrency)
 +		}
++	case "audio":
 +	case "siwc":
 +	default:
 +		return summary, fmt.Errorf("未知测试类型")
@@ -3263,6 +3361,8 @@ index 0000000000000000000000000000000000000000..ed5a12bcf0737f551a8bd51365b8cb7d
 +				runPelican(a, req.Model, req.Effort, variant)
 +			case "fingerprint":
 +				runFingerprint(runCtx, a, req.Model, fpProgress, beforeSend)
++			case "audio":
++				runAudio(a, req.Model)
 +			case "siwc":
 +				runSIWC(a, req.Model)
 +			}
@@ -3317,7 +3417,7 @@ index 0000000000000000000000000000000000000000..ed5a12bcf0737f551a8bd51365b8cb7d
 +	for id, rs := range siwcResults {
 +		sw[id] = slices.Clone(rs)
 +	}
-+	raw, err := json.Marshal(map[string]any{"active": runs, "candy": candyResults, "fingerprint": fp, "pelican": pl, "siwc": sw, "storage_error": storageError})
++	raw, err := json.Marshal(map[string]any{"active": runs, "candy": candyResults, "fingerprint": fp, "audio": audioResults, "pelican": pl, "siwc": sw, "storage_error": storageError})
 +	return raw, err
 +}
 +func Record(kind string, accountID int64, id string) ([]byte, int) {
@@ -3495,10 +3595,10 @@ index 0000000000000000000000000000000000000000..fb1194b6be4ea5372a3398c1501d5f4b
 +}
 diff --git a/backend/internal/codexeval/state.go b/backend/internal/codexeval/state.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971243928e1
+index 0000000000000000000000000000000000000000..f3c264e98b6d72fc0c8929a89d303334050c267b
 --- /dev/null
 +++ b/backend/internal/codexeval/state.go
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,242 @@
 +package codexeval
 +
 +import (
@@ -3512,12 +3612,13 @@ index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971
 +	"strconv"
 +)
 +
-+const historySchemaVersion = 3
++const historySchemaVersion = 4
 +
 +type persistedState struct {
 +	SchemaVersion int                            `json:"schema_version"`
 +	Results       map[string][]candyResult       `json:"results"`
 +	Fingerprints  map[string][]fingerprintResult `json:"fingerprints"`
++	Audios        map[string][]audioRecord       `json:"audios,omitempty"`
 +	Pelicans      map[string][]pelicanResult     `json:"pelicans,omitempty"`
 +	SIWC          map[string][]siwcResult        `json:"siwc,omitempty"`
 +}
@@ -3544,6 +3645,7 @@ index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971
 +		SchemaVersion json.RawMessage            `json:"schema_version"`
 +		Results       map[string][]candyResult   `json:"results"`
 +		Fingerprints  json.RawMessage            `json:"fingerprints"`
++		Audios        map[string][]audioRecord   `json:"audios"`
 +		Pelicans      map[string][]pelicanResult `json:"pelicans"`
 +		SIWC          map[string][]siwcResult    `json:"siwc"`
 +	}
@@ -3579,6 +3681,10 @@ index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971
 +	if fingerprints != nil {
 +		fingerprintResults = fingerprints
 +	}
++	audioResults = state.Audios
++	if audioResults == nil {
++		audioResults = map[string][]audioRecord{}
++	}
 +	if state.Pelicans != nil {
 +		pelicanResults = state.Pelicans
 +	}
@@ -3587,6 +3693,7 @@ index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971
 +	}
 +	keepRecent(candyResults)
 +	keepRecent(fingerprintResults)
++	keepRecent(audioResults)
 +	// Records without a verdict used the previous DeepSeek Flash alias, even in schema 3.
 +	for _, records := range fingerprintResults {
 +		for i := range records {
@@ -3639,7 +3746,7 @@ index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971
 +}
 +
 +func currentState() persistedState {
-+	return persistedState{SchemaVersion: historySchemaVersion, Results: candyResults, Fingerprints: fingerprintResults, Pelicans: pelicanResults, SIWC: siwcResults}
++	return persistedState{SchemaVersion: historySchemaVersion, Results: candyResults, Fingerprints: fingerprintResults, Audios: audioResults, Pelicans: pelicanResults, SIWC: siwcResults}
 +}
 +
 +// Call with mu held so all histories are written as one snapshot.
@@ -3711,12 +3818,15 @@ index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971
 +		fingerprintResults = map[string][]fingerprintResult{}
 +	case "candy":
 +		candyResults = map[string][]candyResult{}
++	case "audio":
++		audioResults = map[string][]audioRecord{}
 +	case "pelican":
 +		pelicanResults = map[string][]pelicanResult{}
 +	case "siwc":
 +		siwcResults = map[string][]siwcResult{}
 +	case "all":
 +		candyResults, fingerprintResults = map[string][]candyResult{}, map[string][]fingerprintResult{}
++		audioResults = map[string][]audioRecord{}
 +		pelicanResults = map[string][]pelicanResult{}
 +		siwcResults = map[string][]siwcResult{}
 +	default:
@@ -3724,6 +3834,7 @@ index 0000000000000000000000000000000000000000..bd9817dc4cd5cb9bfa8b821ea3c19971
 +	}
 +	if err := saveStateLocked(); err != nil {
 +		candyResults, fingerprintResults = previous.Results, previous.Fingerprints
++		audioResults = previous.Audios
 +		pelicanResults = previous.Pelicans
 +		siwcResults = previous.SIWC
 +		return jsonError(http.StatusInternalServerError, "清空测试记录失败："+err.Error())

@@ -164,10 +164,10 @@ index 480f0456732a37a8dae83e74c46c31dbc2b1cd26..ce2c31372f85b2d7be2ce022e23a1b84
  	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
 diff --git a/backend/internal/service/account_codex_eval_service.go b/backend/internal/service/account_codex_eval_service.go
 new file mode 100644
-index 0000000..a47477f
+index 0000000000000000000000000000000000000000..94b5fc766249516c2b1ac5e0e6b57fcc096f1053
 --- /dev/null
 +++ b/backend/internal/service/account_codex_eval_service.go
-@@ -0,0 +1,1004 @@
+@@ -0,0 +1,1037 @@
 +package service
 +
 +import (
@@ -175,6 +175,7 @@ index 0000000..a47477f
 +	"bytes"
 +	"context"
 +	"encoding/json"
++	"errors"
 +	"fmt"
 +	"io"
 +	"net/http"
@@ -397,6 +398,31 @@ index 0000000..a47477f
 +	}
 +}
 +
++var errAudioOnlyOpenAIResponses = errors.New("Audio input is only supported on OpenAI Responses API accounts")
++
++func responsesBodyHasAudioInput(payload map[string]json.RawMessage) bool {
++	var input []struct {
++		Content json.RawMessage `json:"content"`
++	}
++	if json.Unmarshal(payload["input"], &input) != nil {
++		return false
++	}
++	for _, item := range input {
++		var parts []struct {
++			Type string `json:"type"`
++		}
++		if json.Unmarshal(item.Content, &parts) != nil {
++			continue
++		}
++		for _, part := range parts {
++			if part.Type == "input_audio" {
++				return true
++			}
++		}
++	}
++	return false
++}
++
 +// SendCodexEvaluation follows the native account-test transport. It does not
 +// enter the user gateway or recover operational restrictions after success.
 +func (s *AccountTestService) SendCodexEvaluation(ctx context.Context, id int64, body []byte, headers http.Header) (*http.Response, error) {
@@ -424,6 +450,10 @@ index 0000000..a47477f
 +		if err != nil {
 +			return nil, err
 +		}
++	}
++	hasAudio := responsesBodyHasAudioInput(payload)
++	if hasAudio && credentialAccount.Platform != PlatformOpenAI {
++		return nil, errAudioOnlyOpenAIResponses
 +	}
 +
 +	if credentialAccount.Platform == PlatformAnthropic || (credentialAccount.RoutesProtocolByInbound() && credentialAccount.GetAPIProtocol() == APIProtocolAnthropic) || (credentialAccount.routesByModel() && credentialAccount.resolveModelRoutedProtocol(model) == APIProtocolAnthropic) {
@@ -485,6 +515,9 @@ index 0000000..a47477f
 +			} else {
 +				chat = !openai_compat.ShouldUseResponsesAPI(account.Extra)
 +			}
++		}
++		if hasAudio && chat {
++			return nil, errAudioOnlyOpenAIResponses
 +		}
 +		var baseURL string
 +		if siwcToken != "" {
@@ -551,7 +584,7 @@ index 0000000..a47477f
 +			applyOpenAICodexProbeHeaders(req.Header)
 +		}
 +		// Copy only Codex protocol headers from the caller.
-+		for _, key := range []string{"Originator", "User-Agent", "Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite"} {
++		for _, key := range []string{"Originator", "User-Agent", "Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features", "X-Openai-Internal-Codex-Responses-Lite", "X-Codex-Exclude", "X-Codex-Exclude-Stream-Fields"} {
 +			if values := headers.Values(key); len(values) > 0 {
 +				req.Header[key] = append([]string(nil), values...)
 +			}

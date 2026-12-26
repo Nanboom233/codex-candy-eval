@@ -21,6 +21,7 @@ type evaluationSnapshot struct {
 	Active       []run
 	Candy        map[string][]candyResult
 	Fingerprint  map[string][]fingerprintResult
+	Audio        map[string][]audioRecord `json:"audio"`
 	Pelican      map[string][]pelicanResult
 	SIWC         map[string][]siwcResult
 	StorageError string `json:"storage_error"`
@@ -62,6 +63,13 @@ func waitIdle(t *testing.T) {
 	t.Fatal("workers did not exit")
 }
 
+func TestCodexEvalPageVersion(t *testing.T) {
+	page := string(Page())
+	if !strings.Contains(page, "版本 v0.4.10</span>") || strings.Contains(page, "/*AUDIO_SCRIPT*/") {
+		t.Fatal("The embedded page lacks the current version or audio script.")
+	}
+}
+
 func TestCodexEvalRuntime(t *testing.T) {
 	resetInspectionTestState(t)
 	started := make(chan struct{})
@@ -100,6 +108,8 @@ func TestCodexEvalRuntime(t *testing.T) {
 			}
 		case "fixture-siwc":
 			answer = "OK"
+		case "fixture-audio":
+			answer = "LSLLSL"
 		default:
 			return nil, fmt.Errorf("unexpected model %q", req.Model)
 		}
@@ -113,7 +123,7 @@ func TestCodexEvalRuntime(t *testing.T) {
 		}
 		return "selected", nil
 	})
-	for kind, model := range map[string]string{"candy": "fixture-candy", "fingerprint": "fixture-fp", "pelican": "fixture-pelican-orig", "siwc": "fixture-siwc"} {
+	for kind, model := range map[string]string{"candy": "fixture-candy", "fingerprint": "fixture-fp", "audio": "fixture-audio", "pelican": "fixture-pelican-orig", "siwc": "fixture-siwc"} {
 		request := StartRequest{Type: kind, Targets: []Target{{1, 7}, {1, 7}, {1, 8}}, Model: model, Effort: "none", Runs: 2}
 		summary, err := Start(context.Background(), request)
 		if err != nil {
@@ -143,6 +153,15 @@ func TestCodexEvalRuntime(t *testing.T) {
 	}
 	if sw := state.SIWC["7"]; len(sw) != 1 || sw[0].Status != "available" || sw[0].Model != "fixture-siwc" || sw[0].InputTokens != 2 || sw[0].OutputTokens != 3 || evaluationRecord[siwcResult](t, "siwc", sw[0].ID) != sw[0] {
 		t.Fatalf("siwc: %+v", sw)
+	}
+	if rs := state.Audio["7"]; len(rs) != 1 || rs[0].Status != "heard" || rs[0].Answer != "LSLLSL" || rs[0].GroupID != 1 || rs[0].AccountID != 7 {
+		t.Fatalf("audio: %+v", rs)
+	}
+	if _, status := Clear("audio"); status != 200 {
+		t.Fatal(status)
+	}
+	if after := evaluationState(t); len(after.Audio) != 0 || len(after.Candy["7"]) != 2 || len(after.Fingerprint["7"]) != 1 || len(after.SIWC["7"]) != 1 || len(after.Pelican["7"]) != 1 {
+		t.Fatal("Incorrect audio clear scope.")
 	}
 	resolved, sent := resolveCalls.Load(), supplierCalls.Load()
 	if _, err := Start(context.Background(), StartRequest{Type: "pelican", Targets: []Target{{1, 7}}, Model: "fixture", Variant: "unknown"}); err == nil || resolveCalls.Load() != resolved || supplierCalls.Load() != sent {
@@ -279,6 +298,9 @@ func TestCodexHistoryLoad(t *testing.T) {
 		if len(state.Candy["7"]) != 20 || state.Candy["7"][0].RunID != "run-5" || len(state.Pelican["7"]) != 20 || state.Pelican["7"][0].Variant != "all-in-one" {
 			t.Fatal("Incorrect history window")
 		}
+		if rs := state.Audio["7"]; len(rs) != 20 || rs[0].RunID != "audio-5" || rs[19].RunID != "audio-24" {
+			t.Fatalf("Audio history window: %+v", rs)
+		}
 		if _, status := Clear("siwc"); status != 200 {
 			t.Fatal(status)
 		}
@@ -291,6 +313,19 @@ func TestCodexHistoryLoad(t *testing.T) {
 		}
 		if _, status := Clear("candy"); status != 500 || len(evaluationState(t).Candy["7"]) != 20 || evaluationState(t).StorageError == "" {
 			t.Fatal("Failed clear discarded history")
+		}
+		for _, scope := range []string{"audio", "all"} {
+			_, status := Clear(scope)
+			after := evaluationState(t)
+			if status != 500 || after.StorageError == "" || len(after.Audio["7"]) != 20 || after.Audio["7"][0].RunID != "audio-5" || len(after.Candy["7"]) != 20 {
+				t.Fatalf("Failed %s clear discarded history.", scope)
+			}
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if _, status := Clear("all"); status != 200 || len(evaluationState(t).Audio) != 0 {
+			t.Fatal("Clear all did not remove audio history.")
 		}
 	case "original", "all-in-one":
 		if len(state.Candy["7"]) != 1 || state.Candy["7"][0].RunID != "old-candy" || len(state.Pelican["7"]) != 1 || state.Pelican["7"][0].Variant != scenario {
@@ -335,14 +370,18 @@ func TestCodexHistoryMigration(t *testing.T) {
 		return string(data)
 	}
 	const records = `"results":{"7":[{"account_id":7,"group_id":1,"run_id":"old-candy","model":"preserved","ok":true,"answer":"21"}]},"pelicans":{"7":[{"id":"old-pelican","account_id":7,"group_id":1,"run_id":"old-run","model":"preserved","html":"<html>old</html>"`
-	for version := range 3 {
+	for version := range 4 {
 		variant := "original"
 		data := "{" + records + `}]},"fingerprints":{"7":[{"attribution":"retired"}]},"modeltraces":{"7":[{"id":"retired"}]}}`
 		if version > 0 {
-			if version == 2 {
+			if version >= 2 {
 				variant = "all-in-one"
 			}
-			data = fmt.Sprintf(`{"schema_version":%d,%s,"variant":"all-in-one"}]},"fingerprints":{"7":[{"id":"fp","model":"preserved","status":"completed"}]}}`, version, records)
+			var siwc string
+			if version == 3 {
+				siwc = `,"siwc":{"7":[{"id":"old-siwc","status":"available"}]}`
+			}
+			data = fmt.Sprintf(`{"schema_version":%d,%s,"variant":"all-in-one"}]},"fingerprints":{"7":[{"id":"fp","model":"preserved","status":"completed"}]}%s}`, version, records, siwc)
 		}
 		seed(data)
 		backup := filepath.Join(root, fmt.Sprintf("history.v%d.json", version))
@@ -390,8 +429,11 @@ func TestCodexHistoryMigration(t *testing.T) {
 		loadSeededHistory(t, dir, variant)
 		raw := read(t, path)
 		var saved persistedState
-		if json.Unmarshal([]byte(raw), &saved) != nil || saved.SchemaVersion != 3 || saved.Pelicans["7"][0].Variant != variant || saved.Results["7"][0].Status != "" || saved.Results["7"][0].Attempts != 0 || read(t, backup) != data {
+		if json.Unmarshal([]byte(raw), &saved) != nil || saved.SchemaVersion != 4 || saved.Pelicans["7"][0].Variant != variant || saved.Results["7"][0].Status != "" || saved.Results["7"][0].Attempts != 0 || read(t, backup) != data {
 			t.Fatal(raw)
+		}
+		if version == 3 && (len(saved.SIWC["7"]) != 1 || saved.SIWC["7"][0].ID != "old-siwc" || saved.SIWC["7"][0].Status != "available") {
+			t.Fatal("Migration changed the SIWC record.")
 		}
 		if version == 0 && (len(saved.Fingerprints) != 0 || strings.Contains(raw, "retired")) {
 			t.Fatal(raw)
@@ -407,23 +449,27 @@ func TestCodexHistoryMigration(t *testing.T) {
 			t.Fatal("Reload changed the migrated history")
 		}
 	}
-	for _, data := range []string{`{"schema_version":null,"results":{"7":[]}}`, `{"schema_version":4}`, "null"} {
+	for _, data := range []string{`{"schema_version":null,"results":{"7":[]}}`, `{"schema_version":0}`, `{"schema_version":5}`, "null"} {
 		seed(data)
 		loadSeededHistory(t, dir, "invalid")
 		if read(t, path) != data {
 			t.Fatal("Invalid history changed")
 		}
 	}
-	var candy, pages []string
+	var candy, pages, audios []string
 	for n := range 25 {
 		candy = append(candy, fmt.Sprintf(`{"run_id":"run-%d"}`, n))
+		audios = append(audios, fmt.Sprintf(`{"run_id":"audio-%d","status":"heard","answer":"LSLLSL"}`, n))
 		pages = append(pages, fmt.Sprintf(`{"variant":%q}`, []string{"original", "all-in-one"}[n%2]))
 	}
-	seed(fmt.Sprintf(`{"schema_version":3,"results":{"7":[%s]},"pelicans":{"7":[%s]}}`, strings.Join(candy, ","), strings.Join(pages, ",")))
+	seed(fmt.Sprintf(`{"schema_version":4,"results":{"7":[%s]},"pelicans":{"7":[%s]},"audios":{"7":[%s]}}`, strings.Join(candy, ","), strings.Join(pages, ","), strings.Join(audios, ",")))
 	loadSeededHistory(t, dir, "retention")
 	var saved persistedState
 	if json.Unmarshal([]byte(read(t, path+".saved")), &saved) != nil || len(saved.Results["7"]) != 20 || len(saved.Pelicans["7"]) != 20 || saved.Pelicans["7"][1].Variant != "original" {
 		t.Fatal("Incorrect saved history window")
+	}
+	if rs := saved.Audios["7"]; len(rs) != 20 || rs[0].RunID != "audio-5" || rs[19].Answer != "LSLLSL" {
+		t.Fatalf("Saved audio window: %+v", rs)
 	}
 }
 
@@ -592,7 +638,7 @@ func TestSIWCClassifications(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			Initialize(t.TempDir(), func(_ context.Context, _ int64, body []byte, headers http.Header) (*http.Response, error) {
-				if headers.Get("User-Agent") != "cpa-siwc-check/0.4.9" {
+				if headers.Get("User-Agent") != "cpa-siwc-check/0.4.10" {
 					t.Fatalf("unexpected User-Agent: %s", headers.Get("User-Agent"))
 				}
 				return &http.Response{

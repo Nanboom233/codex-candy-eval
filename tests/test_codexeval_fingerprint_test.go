@@ -122,7 +122,7 @@ func TestFingerprintModelMatch(t *testing.T) {
 		t.Fatal("new runs must compare DeepSeek Flash against the current model")
 	}
 	legacy.ID, current.ID, mismatch.ID = "legacy", "current", "mismatch"
-	before, err := json.Marshal(persistedState{SchemaVersion: 3, Fingerprints: map[string][]fingerprintResult{"7": {legacy, current, mismatch, {recordMeta: meta}}}})
+	before, err := json.Marshal(persistedState{SchemaVersion: 4, Fingerprints: map[string][]fingerprintResult{"7": {legacy, current, mismatch, {recordMeta: meta}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,8 +131,8 @@ func TestFingerprintModelMatch(t *testing.T) {
 	}
 	loadSeededHistory(t, dir, "match")
 	after, err := os.ReadFile(statePath)
-	if err != nil || string(after) != string(before) || !strings.Contains(string(after), `"schema_version":3`) {
-		t.Fatalf("loadState must keep the schema 3 file unchanged: %v", err)
+	if err != nil || string(after) != string(before) || !strings.Contains(string(after), `"schema_version":4`) {
+		t.Fatalf("loadState must keep the schema 4 file unchanged: %v", err)
 	}
 }
 
